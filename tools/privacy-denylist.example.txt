@@ -11,7 +11,9 @@
 # without it the built-in list alone decides the result.
 
 # --- your own storage roots ---------------------------------------------------------------
-# /volume2/my-share
+# Shown as a pattern, not as a literal root, so this example file does not itself contain a
+# path that a working-tree grep would flag.
+# /volume\d+/my-share
 # /mnt/my-nas
 
 # --- hosts and addresses ------------------------------------------------------------------

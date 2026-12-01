@@ -136,8 +136,13 @@ $BuiltInDenylist = @(
     '-----BEGIN [A-Z ]*PRIVATE KEY-----'
 
     # Real library content: identification codes and studio names that appeared in the fixtures.
+    #
+    # The studio name is written with \uXXXX escapes instead of the literal characters: .NET regex
+    # decodes them at match time, so the pattern still matches, while this file -- which is tracked
+    # in a public repository -- does not itself contain the string it is looking for. That way
+    # `git grep` over the published tree stays clean instead of matching the scanner's own source.
     '\b[A-Z]{2,5}-\d{2,4}\b(?!-)'
-    'エスワン'
+    '\u30a8\u30b9\u30ef\u30f3'
     'S1 NO\.1'
     'S1%20NO'
 )
