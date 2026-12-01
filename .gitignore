@@ -1,0 +1,41 @@
+# Build output
+bin/
+obj/
+out/
+out*/
+deploy/
+deploy*/
+
+# Release / packaged artifacts — never commit binaries
+*.dll
+*.pdb
+*.exe
+*.nupkg
+*.snupkg
+*.zip
+
+# IDE / tooling
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userprefs
+*.DotSettings.user
+
+# Local scratch, backups and verification material
+src-v11-backup/
+plugins-backup-*/
+verify/
+_smoketest/
+raw/
+sig/
+e2e*/
+poc2*/
+unit*/
+sec*/
+*.log
+
+# OS noise
+.DS_Store
+Thumbs.db

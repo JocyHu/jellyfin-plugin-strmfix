@@ -1,0 +1,153 @@
+using System;
+using System.IO;
+using System.Reflection;
+using HarmonyLib;
+using MediaBrowser.Controller.Entities;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.Entities;
+using MediaBrowser.Model.MediaInfo;
+using Microsoft.Extensions.Logging;
+
+namespace StrmLocalPathFix.Patches;
+
+/// <summary>
+/// Postfixes <c>BaseItem.GetVersionInfo(bool, BaseItem, MediaSourceType, string)</c>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// Even with a correct <see cref="BaseItem.ShortcutPath"/>, Jellyfin 13 refuses to surface a local file
+/// as a shortcut source: it computes the protocol of the shortcut target and only rewrites the media
+/// source when that protocol is NOT <see cref="MediaProtocol.File"/>. This postfix restores the old
+/// behaviour for targets that really are local absolute paths.
+/// </para>
+/// <para>
+/// The postfix only acts on <see cref="PathPolicy.Verdict.LocalFile"/> values. A
+/// <see cref="PathPolicy.Verdict.Remote"/> shortcut (http/https/rtsp/rtp) is left completely alone:
+/// upstream already produced the correct remote media source for it, and the 8 legacy
+/// <c>http://127.0.0.1:18096/...</c> entries must keep working.
+/// </para>
+/// <para>
+/// Defence in depth: the same <see cref="PathPolicy"/> predicate used by
+/// <see cref="ProbeProviderPatch"/> is applied here again. If the prefix is bypassed, disabled, or
+/// another plugin writes a hostile <c>ShortcutPath</c>, this postfix still refuses to publish it, so
+/// nothing dangerous can reach ffprobe or <c>PhysicalFileResult</c> through this path.
+/// </para>
+/// </remarks>
+[HarmonyPatch]
+internal static class BaseItemPatch
+{
+    /// <summary>
+    /// Resolves the patched method. Also used by verify.sh to assert the patch target exists.
+    /// </summary>
+    /// <returns>The method, or null when the running Jellyfin build does not expose it.</returns>
+    public static MethodBase? TargetMethod()
+    {
+        return AccessTools.Method(
+            typeof(BaseItem),
+            "GetVersionInfo",
+            new[] { typeof(bool), typeof(BaseItem), typeof(MediaSourceType), typeof(string) });
+    }
+
+    /// <summary>
+    /// Rewrites the produced media source so the .strm resolves to its local target file.
+    /// </summary>
+    /// <param name="item">The item the media source was built for.</param>
+    /// <param name="__result">The media source produced by the original method.</param>
+    [HarmonyPostfix]
+    public static void Postfix(BaseItem item, ref MediaSourceInfo? __result)
+    {
+        try
+        {
+            if (!Plugin.IsEnabled)
+            {
+                return;
+            }
+
+            if (__result is null || item is not Video video || !video.IsShortcut)
+            {
+                return;
+            }
+
+            var shortcutPath = video.ShortcutPath;
+            if (string.IsNullOrWhiteSpace(shortcutPath))
+            {
+                return;
+            }
+
+            switch (PathPolicy.Classify(shortcutPath, out var resolvedPath, out var reason))
+            {
+                case PathPolicy.Verdict.Remote:
+                    // http/https/rtsp/rtp: upstream already rewrote the media source correctly
+                    // (Protocol != File, IsRemote). Interfering here would turn a working remote
+                    // stream into a local file lookup, so do nothing at all - no log noise either,
+                    // because this is a supported, expected case for the 8 legacy .strm entries.
+                    return;
+
+                case PathPolicy.Verdict.Deny:
+                    // Defence in depth: the prefix normally guarantees this, but a different plugin
+                    // (or a future Jellyfin code path) could set ShortcutPath directly. Never
+                    // publish it.
+                    Plugin.Log.LogWarning(
+                        "STRMFIX: rejected unsafe shortcut path: {File}: {Reason}: {Value}",
+                        item.Path,
+                        reason,
+                        PathPolicy.DescribeValue(shortcutPath));
+                    return;
+            }
+
+            if (!File.Exists(resolvedPath))
+            {
+                return;
+            }
+
+            var extension = Path.GetExtension(resolvedPath);
+            long size;
+            try
+            {
+                size = new FileInfo(resolvedPath).Length;
+            }
+            catch (Exception ex)
+            {
+                // Unreadable file (permissions, race): leave the stock media source alone.
+                Plugin.Log.LogDebug(ex, "STRMFIX: cannot stat {Path}", resolvedPath);
+                return;
+            }
+
+            __result.Path = resolvedPath;
+            __result.Protocol = MediaProtocol.File;
+            __result.IsRemote = false;
+            __result.Size = size;
+
+            // The stock code derives Container from item.Path, which for a shortcut is "strm".
+            if (extension.Length > 1)
+            {
+                __result.Container = extension.TrimStart('.').ToLowerInvariant();
+            }
+
+            // The original method ended with two overwrites:
+            //   info.SupportsDirectStream = MediaSourceManager.SupportsDirectStream(info.Path, info.Protocol);
+            //   if (video.VideoType != VideoType.VideoFile) info.SupportsDirectStream = false;
+            // Both ran against the .strm path, so their result is meaningless here. The postfix runs
+            // last, so setting the flags afterwards is sufficient.
+            __result.SupportsDirectStream = true;
+
+            if (__result.VideoType is null)
+            {
+                __result.VideoType = VideoType.VideoFile;
+            }
+
+            if (Plugin.Instance?.Configuration?.VerboseLogging == true)
+            {
+                Plugin.Log.LogInformation(
+                    "STRMFIX media source: {File} -> {Path} ({Size} bytes)",
+                    item.Path,
+                    resolvedPath,
+                    size);
+            }
+        }
+        catch (Exception ex)
+        {
+            Plugin.Log.LogError(ex, "STRMFIX FAILED: BaseItem.GetVersionInfo: {Message}", ex.Message);
+        }
+    }
+}

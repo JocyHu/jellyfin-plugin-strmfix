@@ -1,0 +1,59 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>StrmLocalPathFix</AssemblyName>
+    <RootNamespace>StrmLocalPathFix</RootNamespace>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+    <Version>1.2.0.0</Version>
+    <AssemblyVersion>1.2.0.0</AssemblyVersion>
+    <FileVersion>1.2.0.0</FileVersion>
+    <Product>StrmLocalPathFix</Product>
+    <Description>Restores local absolute path support for .strm files in Jellyfin 13.</Description>
+    <DebugType>portable</DebugType>
+    <Deterministic>true</Deterministic>
+    <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Shared framework types (ILogger, IServiceCollection, IHostedService) come from the ASP.NET Core
+         shared framework, exactly like Jellyfin itself. Nothing from here is copied next to the plugin. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Jellyfin assemblies are compile-time references only. Private=false is mandatory: shipping copies
+         would make PluginLoadContext resolve a second copy and break type identity with the server. -->
+    <Reference Include="MediaBrowser.Controller">
+      <HintPath>/jfbin/MediaBrowser.Controller.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="MediaBrowser.Providers">
+      <HintPath>/jfbin/MediaBrowser.Providers.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="MediaBrowser.Model">
+      <HintPath>/jfbin/MediaBrowser.Model.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Emby.Server.Implementations">
+      <HintPath>/jfbin/Emby.Server.Implementations.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="MediaBrowser.Common">
+      <HintPath>/jfbin/MediaBrowser.Common.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- 2.4.3 is the minimum that survives .NET 10 / coreclr 10.0.15; 2.3.6-2.4.1 throw
+         PlatformNotSupportedException and silently do nothing. This one IS shipped with the plugin. -->
+    <PackageReference Include="Lib.Harmony" Version="2.4.3" />
+  </ItemGroup>
+
+</Project>
