@@ -23,8 +23,8 @@ static int Run()
     var outDir2 = ResolveDir("STRMFIX_OUT", "out");
     var plugin = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(outDir2, "StrmLocalPathFix.dll"));
 
-    // B1: the plugin only accepts paths under AllowedPathPrefixes, so the fixture must live
-    // inside the real whitelisted tree instead of the system temp directory.
+    // The fixture lives under TestRoot() rather than the assembly's bin directory so a real library
+    // tree can be used on a server without touching the repo. See TestRoot for resolution order.
     var work = Path.Combine(TestRoot(), "strmfix-rt-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(work);
     var mp4 = Path.Combine(work, "movie.mp4");
@@ -158,10 +158,15 @@ static string RepoRoot()
     return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
 }
 
-// Fixture root for the .strm targets. PathPolicy's shipped whitelist is the literal
-// "/volume2/CloudNAS" and Classify compares Path.GetFullPath(candidate) against
-// Path.GetFullPath(prefix) ordinally, so the fixture has to resolve from that same literal:
-// C:\volume2\CloudNAS on Windows, /volume2/CloudNAS on Unix. Override with STRMFIX_TESTROOT.
+// Fixture root for the .strm targets.
+//
+// Since 1.3.0.0 the local lane has no directory restriction by default: Classify accepts any
+// absolute path that carries a media extension, so the fixture no longer has to live inside a
+// hard-coded whitelisted tree. It only has to be a real directory the process can write to, and the
+// .strm targets are built underneath it. Resolution order:
+//   1. STRMFIX_TESTROOT                       (CI / a real library root)
+//   2. <repo>/tests/.testroot, first line     (local override, git-ignored)
+//   3. the system temp directory              (works out of the box, no setup)
 static string TestRoot()
 {
     var overridden = Environment.GetEnvironmentVariable("STRMFIX_TESTROOT");
@@ -170,5 +175,20 @@ static string TestRoot()
         return Path.GetFullPath(overridden);
     }
 
-    return Path.GetFullPath("/volume2/CloudNAS/115/Emby");
+    var pointer = Path.Combine(RepoRoot(), "tests", ".testroot");
+    if (File.Exists(pointer))
+    {
+        foreach (var line in File.ReadAllLines(pointer))
+        {
+            var candidate = line.Trim();
+            if (candidate.Length == 0 || candidate.StartsWith('#'))
+            {
+                continue;
+            }
+
+            return Path.GetFullPath(candidate);
+        }
+    }
+
+    return Path.GetFullPath(Path.Combine(Path.GetTempPath(), "strmfix-testroot"));
 }

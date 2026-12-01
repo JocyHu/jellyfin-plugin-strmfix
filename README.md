@@ -34,6 +34,32 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 
 > 不要额外拷入 `StrmLocalPathFix.deps.json`、`.pdb`、`.xml` —— 它们会让插件主机把 `0Harmony.dll` 解析进插件的 collectible 加载上下文，导致补丁静默失效。
 
+## 配置界面
+
+插件实现了 Jellyfin 的 `IHasWebPages`，所以配置页和其它官方插件一样内嵌在仪表盘里，**不需要额外部署任何静态文件**。
+
+打开方式：
+
+**控制台 → 插件 → 我的插件 → StrmLocalPathFix → 设置**
+
+（等价直链：`http://<jellyfin-host>:8096/web/ConfigurationPage?name=StrmLocalPathFix`，需要已登录的管理员会话。）
+
+页面内容：
+
+| 区域 | 说明 |
+| --- | --- |
+| **运行状态** | 只读。绿色「正常」表示两处补丁都装上了；红色「未生效」时右侧给出具体原因（版本不支持、`0Harmony.dll` 缺失、上游签名变动等）。这两个值由服务端计算，页面上改不了，也不会被写回配置文件。 |
+| **启用补丁** | 对应 `Enabled`。关闭后两处补丁全部透传，行为完全等同于原生 Jellyfin。 |
+| **详细日志** | 对应 `VerboseLogging`。开启后逐条打印被接受的路径映射，排障用。 |
+| **允许的本地路径前缀** | 对应 `AllowedPathPrefixes`，一行一个目录。**留空表示允许任意本地路径**（此时唯一的范围约束是扩展名白名单）。 |
+| **额外允许的扩展名** | 对应 `ExtraAllowedExtensions`，一行一个，不含点，`m2ts` / `.m2ts` / `*.m2ts` 等价。 |
+
+各字段的完整语义、默认值与安全含义见下一节 **配置**。
+
+改完点「保存」，**需要重启 Jellyfin** 才会重新装载补丁（补丁在 `IHostedService.StartAsync` 里一次性安装，运行期不会热重载）。多行文本框里的空行会被忽略，每行首尾空白会被裁掉。
+
+配置页与直接编辑 XML 完全等价，两者读写同一份 `<plugins>/configurations/StrmLocalPathFix.xml`。
+
 ## 配置
 
 配置文件：`<plugins>/configurations/StrmLocalPathFix.xml`
@@ -43,9 +69,8 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Enabled>true</Enabled>
   <VerboseLogging>false</VerboseLogging>
-  <AllowedPathPrefixes>
-    <string>/volume2/CloudNAS</string>
-  </AllowedPathPrefixes>
+  <AllowedPathPrefixes />
+  <ExtraAllowedExtensions />
 </PluginConfiguration>
 ```
 
@@ -53,7 +78,13 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 | --- | --- | --- |
 | `Enabled` | `true` | 总开关。`false` 时两处补丁全部透传，行为完全等同于原生 Jellyfin。 |
 | `VerboseLogging` | `false` | 逐条打印被接受的映射，排障用，平时关闭。 |
-| `AllowedPathPrefixes` | `/volume2/CloudNAS` | 允许 `.strm` 指向的目录树，每个前缀一个 `<string>` 元素。空/缺失时回落到默认值，**永远不会变成放行一切**；按目录边界匹配（`/volume2/CloudNAS` 不匹配 `/volume2/CloudNASevil`）；先 `Path.GetFullPath()` 规范化（解析 `..`）再比对前缀。 |
+| `AllowedPathPrefixes` | 空（不限制目录） | **可选的收窄手段**。留空表示允许任意本地路径；填了则只接受这些目录树下的目标，每个前缀一个 `<string>` 元素。按目录边界匹配（`/mnt/media` 不匹配 `/mnt/mediaevil`）；先 `Path.GetFullPath()` 规范化（解析 `..`）再比对前缀。 |
+| `ExtraAllowedExtensions` | 空 | 追加媒体扩展名，大小写不敏感，`m2ts` / `.m2ts` / `*.m2ts` 三种写法等价。内置白名单见下。 |
+
+内置媒体扩展名白名单（第 6 道闸，始终生效）：
+
+- 视频：`mp4` `mkv` `ts` `m2ts` `mpg` `mpeg` `avi` `wmv` `mov` `flv` `webm` `m4v` `rmvb` `rm` `3gp` `ogv` `asf` `vob` `iso`
+- 音频：`mp3` `flac` `aac` `m4a` `ogg` `wav` `opus` `wma`
 
 ## 安全边界
 
@@ -67,11 +98,12 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 4. 其它任何 `://` → 拒绝。
 5. 必须是绝对路径 → 否则拒绝。
 6. `Path.GetFullPath` 规范化 → 失败则拒绝；规范化之后**再做一次**禁字符检查。
-7. 目录边界前缀校验 → 不在 `AllowedPathPrefixes` 内则拒绝。
+7. **媒体扩展名白名单** → 非白名单后缀（`.txt`、`.json`、`.pem`、无后缀……）一律拒绝并打 `STRMFIX: rejected non-media extension`。这是默认放行任意本地路径时唯一始终生效的范围约束。
+8. 目录边界前缀校验 → **仅在 `AllowedPathPrefixes` 非空时生效**；不在范围内则拒绝。
 
 拒绝时统一打 Warning，日志值转义控制字符并截断到 200 字符，防止伪造日志行。
 
-**使用约束：** 媒体库目录只能给可信账号写（能写 `.strm` 的人等价于能让 Jellyfin 读/下发该进程可读的任意文件并触发 `ffprobe`）；`AllowedPathPrefixes` 保持最小集合，不要写成 `/`；不要在媒体库目录可被不可信用户写入或多租户的环境使用。白名单只约束**路径范围**，不约束**写入者身份**。
+**使用约束：** 媒体库目录只能给可信账号写（能写 `.strm` 的人等价于能让 Jellyfin 读/下发该进程可读的任意文件并触发 `ffprobe`）；默认策略允许任意本地路径，靠**扩展名白名单**把可下发的目标收敛到媒体文件，路径范围请按需用 `AllowedPathPrefixes` 收窄；不要在媒体库目录可被不可信用户写入或多租户的环境使用。白名单只约束**路径范围与文件类型**，不约束**写入者身份**。
 
 ## 已知限制
 
@@ -80,6 +112,16 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 3. **`0Harmony.dll` 必须随安装包一起分发。** `meta.json` 的 `assemblies` 只列 `StrmLocalPathFix.dll`：上游 `PluginLoadContext` 是 collectible ALC，Harmony 在其中无法工作（`NotSupportedException: Resolving to a collectible assembly is not supported`）。插件由 `HarmonyBootstrap.EnsureLoaded()` 通过 `AssemblyLoadContext.Default.LoadFromAssemblyPath` 从插件目录自行加载它 —— 所以它不在 `assemblies` 里，但**必须与主 DLL 同目录**。缺了它插件只会 DEGRADED，不会让服务器起不来。
 4. **上游改方法签名会 DEGRADED，而非静默失效。** 两处补丁任一装不上就 `UnpatchAll` 全撤，服务器回到完全原生状态并只打一行 `STRMFIX DEGRADED:`，绝不留下「Prefix 装了、Postfix 没装」的半补丁状态。
 5. `.strm` 只读第一条有效行（跳过空行与 `#` 注释）；只处理 `Video` 不处理 `Audio`；`Bitrate` 不重算、`SupportsDirectStream` 置 `true`、`MediaStreams` 可能为空（受上游 `EnableRemoteContentProbe` 闸门约束），均不影响 DirectPlay。
+6. **仓库的 git 历史保留早期开发阶段的示例路径。** 当前工作树已全部脱敏为文档化的示例路径（`/mnt/media`、`/media/library`、`EXAMPLE-001`、`192.0.2.10` 等），但历史提交中仍可看到提交者本机的目录结构。历史未被改写是有意选择；代码本身不包含任何凭据，仓库里出现的路径都是开发期的本地路径。若你需要引用本仓库，请以当前工作树为准。
+
+## 关于 v1.2.0.0 及更早版本
+
+`v1.2.0.0` 及其之前的版本是开发阶段的产物，与你当前看到的这份源码有两点差异，请在使用或引用旧版本前知悉：
+
+1. **旧版本的默认配置与路径策略不同。** 1.2.0.0 把路径范围写死为作者自己的一个局域网共享目录（以 `AllowedPathPrefixes` 的默认值形式出现），目标不在该目录下就会被静默丢弃；1.3.0.0 改为「默认允许任意本地绝对路径 + 媒体扩展名白名单」，`AllowedPathPrefixes` 变成可选的收窄手段。因此旧版本在别人的环境里通常表现为「装了但没效果」。
+2. **旧版本的源码与文档中包含示例占位符式的本机路径。** 这些字符串是开发期作者本机的目录结构与局域网地址，不含任何凭据、令牌或密钥，也不是可以指向任何真实服务的有效地址。它们停留在历史提交里（本项目有意不改写历史）；当前工作树与 1.3.0.0 的发布包已经全部替换为文档化的示例值（如 `/mnt/media`、`/media/library`、`EXAMPLE-001`、`192.0.2.10`）。
+
+因此：**请使用 1.3.0.0 或更新版本**，插件存储库 URL 与手动安装方式见上文。如果你要引用本仓库的源码，请以当前工作树的 `main` 为准，不要以旧标签的内容为准。
 
 ## 如何确认生效
 
@@ -96,7 +138,7 @@ STRMFIX ACTIVE: "active: both patches installed"
 ```bash
 curl -s -H 'Authorization: MediaBrowser Token="<token>"' \
   'http://<jellyfin-host>:8096/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configuration'
-# {"Enabled":true,"VerboseLogging":false,"AllowedPathPrefixes":["/volume2/CloudNAS"],
+# {"Enabled":true,"VerboseLogging":false,"AllowedPathPrefixes":[],"ExtraAllowedExtensions":[],
 #  "IsHealthy":true,"HealthStatus":"active: both patches installed"}
 ```
 

@@ -5,6 +5,10 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <NoWarn>CS8600;CS8602;CS8604</NoWarn>
+    <!-- Launch through "dotnet exec e2e.dll" instead of a native apphost, for the same reason as
+         tests/unit/rt.csproj: an apphost started from inside this checkout is confined by a
+         filesystem filter and cannot create the temp fixture directory. -->
+    <UseAppHost>false</UseAppHost>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />

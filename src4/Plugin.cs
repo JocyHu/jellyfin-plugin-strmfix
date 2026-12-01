@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Common.Plugins;
+using MediaBrowser.Model.Plugins;
 using MediaBrowser.Model.Serialization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -8,11 +10,10 @@ using Microsoft.Extensions.Logging.Abstractions;
 namespace StrmLocalPathFix;
 
 /// <summary>
-/// The plugin entry point. Jellyfin's optional IHasWebPages contract is deliberately not
-/// implemented: this plugin has no configuration page, so there is no reason to couple to the
-/// web UI types.
+/// The plugin entry point. Implements <see cref="IHasWebPages"/> so the dashboard can host the
+/// configuration page (<c>Configuration/config.html</c>) the same way an official plugin does.
 /// </summary>
-public sealed class Plugin : BasePlugin<PluginConfiguration>
+public sealed class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
     /// <summary>
     /// The fixed plugin id. Must never change, or Jellyfin will treat upgrades as a different plugin.
@@ -47,6 +48,26 @@ public sealed class Plugin : BasePlugin<PluginConfiguration>
     public override string Description =>
         "Strm local path support: allows .strm files to point at local absolute paths and exposes " +
         "them as File:// media sources again (Jellyfin 13 hardened this away in GHSA-j2hf-x4q5-47j3).";
+
+    /// <summary>
+    /// Declares the dashboard configuration page served at
+    /// <c>GET /web/ConfigurationPage?name=StrmLocalPathFix</c>.
+    /// </summary>
+    /// <remarks>
+    /// <c>EmbeddedResourcePath</c> is the manifest resource name, which is the project root namespace
+    /// plus the item path, not the path on disk. Use the namespace rather than a literal so a rename
+    /// cannot silently 404 the page.
+    /// </remarks>
+    /// <returns>The pages contributed by this plugin.</returns>
+    public IEnumerable<PluginPageInfo> GetPages() =>
+        new[]
+        {
+            new PluginPageInfo
+            {
+                Name = Name,
+                EmbeddedResourcePath = GetType().Namespace + ".Configuration.config.html",
+            },
+        };
 
     /// <summary>
     /// Gets or sets the logger shared with the Harmony patches. Set by <see cref="StrmFixService"/>

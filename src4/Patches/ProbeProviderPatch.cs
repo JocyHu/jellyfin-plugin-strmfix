@@ -30,14 +30,15 @@ namespace StrmLocalPathFix.Patches;
 /// </description></item>
 /// <item><description>
 /// <see cref="PathPolicy.Verdict.LocalFile"/> - no URI scheme, no quote/shell/redirection
-/// characters, an absolute local path, and - after <c>Path.GetFullPath</c> - inside
-/// <see cref="PluginConfiguration.AllowedPathPrefixes"/>. The normalized path is assigned and the
-/// original method is skipped.
+/// characters, an absolute local path with a whitelisted media extension, and - when the optional
+/// <see cref="PluginConfiguration.AllowedPathPrefixes"/> is filled in - inside one of those trees.
+/// The normalized path is assigned and the original method is skipped.
 /// </description></item>
 /// <item><description>
 /// <see cref="PathPolicy.Verdict.Deny"/> - everything else (file://, ftp://, udp://, rtmp://,
-/// traversal, hostile characters). Logged as <c>STRMFIX: rejected unsafe strm line</c> and the
-/// original method is skipped, so the stale database value is left untouched exactly like stock
+/// traversal, hostile characters, a non-media extension such as <c>/etc/shadow</c>). Logged as
+/// <c>STRMFIX: rejected unsafe strm line</c> (or <c>STRMFIX: rejected non-media extension</c>) and
+/// the original method is skipped, so the stale database value is left untouched exactly like stock
 /// Jellyfin does.
 /// </description></item>
 /// </list>
@@ -131,11 +132,21 @@ internal static class ProbeProviderPatch
                     return true;
 
                 case PathPolicy.Verdict.Deny:
-                    Plugin.Log.LogWarning(
-                        "STRMFIX: rejected unsafe strm line: {File}: {Reason}: {Value}",
-                        path,
-                        reason,
-                        PathPolicy.DescribeValue(shortcutPath));
+                    if (string.Equals(reason, PathPolicy.NonMediaExtensionReason, StringComparison.Ordinal))
+                    {
+                        Plugin.Log.LogWarning(
+                            "STRMFIX: rejected non-media extension: {File}: {Value}",
+                            path,
+                            PathPolicy.DescribeValue(shortcutPath));
+                    }
+                    else
+                    {
+                        Plugin.Log.LogWarning(
+                            "STRMFIX: rejected unsafe strm line: {File}: {Reason}: {Value}",
+                            path,
+                            reason,
+                            PathPolicy.DescribeValue(shortcutPath));
+                    }
 
                     // Skip the original: it would log its own warning and we must not let a stale
                     // value from the database be re-published either. ShortcutPath is left untouched.

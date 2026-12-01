@@ -6,9 +6,11 @@ using System.Runtime.CompilerServices;
 using System.Runtime.Loader;
 using Microsoft.Extensions.Logging;
 
+// Assemblies resolve relative to the repository (jfbin/) and the build output (out/), so the
+// harness runs on any platform instead of only inside the old container mounts.
 AssemblyLoadContext.Default.Resolving += (ctx, name) =>
 {
-    foreach (var dir in new[] { "/jfbin", "/out" })
+    foreach (var dir in new[] { JfBinDir(), OutDir() })
     {
         var c = Path.Combine(dir, name.Name + ".dll");
         if (File.Exists(c)) return ctx.LoadFromAssemblyPath(c);
@@ -17,6 +19,55 @@ AssemblyLoadContext.Default.Resolving += (ctx, name) =>
 };
 
 return Run();
+
+/// <summary>
+/// Resolves <paramref name="leaf"/> under the repository root, honouring the environment override
+/// the other harnesses use so the suite runs on any platform without container mounts.
+/// </summary>
+static string ResolveDir(string envVar, string leaf)
+{
+    var overridden = Environment.GetEnvironmentVariable(envVar);
+    if (!string.IsNullOrWhiteSpace(overridden) && Directory.Exists(overridden))
+    {
+        return Path.GetFullPath(overridden);
+    }
+
+    return Path.GetFullPath(Path.Combine(RepoRoot(), leaf));
+}
+
+static string OutDir() => ResolveDir("STRMFIX_OUT", "out");
+
+static string JfBinDir() => ResolveDir("STRMFIX_JFBIN", "jfbin");
+
+/// <summary>Fixture root: a temp directory by default, or a caller-supplied library tree.</summary>
+static string E2eRoot()
+{
+    var overridden = Environment.GetEnvironmentVariable("STRMFIX_E2E_ROOT");
+    if (!string.IsNullOrWhiteSpace(overridden) && Directory.Exists(overridden))
+    {
+        return Path.GetFullPath(overridden);
+    }
+
+    return Path.GetFullPath(Path.Combine(Path.GetTempPath(), "strmfix-e2e"));
+}
+
+/// <summary>Walks up from the test binary until it finds the repository root.</summary>
+static string RepoRoot()
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null)
+    {
+        if (Directory.Exists(Path.Combine(dir.FullName, "src4")) ||
+            File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+        {
+            return dir.FullName;
+        }
+
+        dir = dir.Parent;
+    }
+
+    return AppContext.BaseDirectory;
+}
 
 static int Run()
 {
@@ -32,13 +83,14 @@ static int Run()
     var sink = new List<string>();
     var lf = LoggerFactory.Create(b => b.AddProvider(new ListProvider(sink)).SetMinimumLevel(LogLevel.Trace));
 
-    var plugin = AssemblyLoadContext.Default.LoadFromAssemblyPath("/out/StrmLocalPathFix.dll");
+    var plugin = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.Combine(OutDir(), "StrmLocalPathFix.dll"));
     var harmonyType = AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName("0Harmony"))
         .GetType("HarmonyLib.Harmony", true);
 
-    // B1: the plugin only accepts paths under AllowedPathPrefixes, so the fixture must live
-    // inside the real whitelisted tree instead of /tmp (mounted into the harness container).
-    var work = Path.Combine("/volume2/CloudNAS/115/Emby", "strmfix-e2e-" + Guid.NewGuid().ToString("N"));
+    // The shipped default restricts nothing by directory, only by extension, so the fixture can
+    // live in a normal writable temp directory. STRMFIX_E2E_ROOT still lets it run against a real
+    // library tree when a full end-to-end check is wanted.
+    var work = Path.Combine(E2eRoot(), "strmfix-e2e-" + Guid.NewGuid().ToString("N"));
     Directory.CreateDirectory(work);
     var mp4 = Path.Combine(work, "movie.mp4");
     File.WriteAllBytes(mp4, new byte[8192]);
@@ -101,7 +153,7 @@ static int Run()
     // The strm file now carries an http URL. Our prefix must return true, so the original
     // FetchShortcutInfo body runs and assigns ShortcutPath itself - exactly like stock.
     var remoteStrm = Path.Combine(work, "remote.strm");
-    const string RemoteUrl = "http://127.0.0.1:18096/S1%20NO.1%20STYLE/SNIS-110/SNIS-110-C.mp4";
+    const string RemoteUrl = "http://127.0.0.1:18096/Example%20Studio/EXAMPLE-001/EXAMPLE-001.mp4";
     File.WriteAllText(remoteStrm, RemoteUrl + "\n");
     MediaBrowser.Controller.Entities.Video NewRemoteItem()
     {

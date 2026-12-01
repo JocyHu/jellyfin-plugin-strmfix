@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8" />
+    <title>StrmLocalPathFix</title>
+</head>
+<body>
+    <!--
+        Dashboard configuration page for StrmLocalPathFix.
+
+        Served by GET /web/ConfigurationPage?name=StrmLocalPathFix, which resolves to the
+        embedded resource StrmLocalPathFix.Configuration.config.html. Kept as plain static
+        HTML with an inline script: no build step, no bundler, no external dependency.
+
+        Jellyfin injects this markup into the dashboard DOM and then raises a "pageshow"
+        event on the page element, which is where the configuration is loaded.
+    -->
+    <div id="configPage"
+         data-role="page"
+         class="page type-interior pluginConfigurationPage configPage"
+         data-require="emby-input,emby-button,emby-checkbox,emby-textarea">
+
+        <div data-role="content">
+            <div class="content-primary">
+
+                <div class="verticalSection">
+                    <h2 class="sectionTitle">StrmLocalPathFix</h2>
+                    <p class="fieldDescription">
+                        让 Jellyfin 13 重新把 <code>.strm</code> 中指向本地绝对路径的目标当作真实媒体源。
+                        修改后需要重启 Jellyfin 才会重新装载补丁。
+                    </p>
+                </div>
+
+                <div class="verticalSection">
+                    <h2 class="sectionTitle">运行状态</h2>
+
+                    <!-- Read-only health view. Both values are produced by the server and are
+                         never sent back: PluginConfiguration marks them [XmlIgnore] and they
+                         have no setters. Rendered through textContent only. -->
+                    <div class="inputContainer">
+                        <span class="inputLabel">补丁状态</span>
+                        <div class="fieldDescription">
+                            <span id="healthBadge"
+                                  style="display:inline-block;padding:2px 10px;border-radius:10px;font-weight:600;">读取中…</span>
+                            <span id="healthStatus" style="margin-left:8px;"></span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="verticalSection">
+                    <h2 class="sectionTitle">配置</h2>
+
+                    <form class="configForm">
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
+                                <input is="emby-checkbox" type="checkbox" id="enabled" />
+                                <span>启用补丁</span>
+                            </label>
+                            <div class="fieldDescription">
+                                总开关。关闭时两处补丁全部透传，行为完全等同于原生 Jellyfin；
+                                关闭后仍然保留在插件列表里。
+                            </div>
+                        </div>
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
+                                <input is="emby-checkbox" type="checkbox" id="verboseLogging" />
+                                <span>详细日志</span>
+                            </label>
+                            <div class="fieldDescription">
+                                逐条打印被接受的路径映射，仅用于排障，平时保持关闭。
+                            </div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <textarea is="emby-textarea"
+                                      id="allowedPathPrefixes"
+                                      label="允许的本地路径前缀"
+                                      placeholder="留空表示允许任意本地路径"
+                                      style="min-height:6em;"></textarea>
+                            <div class="fieldDescription">
+                                一行一个目录前缀，可选。留空表示允许任意本地路径（此时唯一的范围约束是下面的扩展名白名单）。
+                                按目录边界匹配，<code>/mnt/media</code> 不会匹配 <code>/mnt/mediaevil</code>；
+                                先做路径规范化再比对，因此 <code>..</code> 无法绕过。
+                            </div>
+                        </div>
+
+                        <div class="inputContainer">
+                            <textarea is="emby-textarea"
+                                      id="extraAllowedExtensions"
+                                      label="额外允许的扩展名"
+                                      placeholder="一行一个，不含点，例如 m2ts"
+                                      style="min-height:6em;"></textarea>
+                            <div class="fieldDescription">
+                                追加内置白名单之外的媒体扩展名，一行一个，大小写不敏感。
+                                写 <code>m2ts</code>、<code>.m2ts</code> 或 <code>*.m2ts</code> 效果相同。
+                                内置白名单已覆盖 ffmpeg 能解复用的常见容器，通常留空即可。
+                            </div>
+                        </div>
+
+                        <div>
+                            <button is="emby-button" type="submit" class="raised button-submit block">
+                                <span>保存</span>
+                            </button>
+                        </div>
+
+                    </form>
+                </div>
+
+                <div class="verticalSection">
+                    <h2 class="sectionTitle">说明</h2>
+                    <ul class="fieldDescription">
+                        <li>配置文件同时可以直接编辑：<code>&lt;plugins&gt;/configurations/StrmLocalPathFix.xml</code>。</li>
+                        <li>本页只改配置，不会改动任何 <code>.strm</code> 文件。</li>
+                        <li>安全边界由服务端强制执行，本页的输入无法绕过扩展名白名单与字符检查。</li>
+                    </ul>
+                </div>
+
+            </div>
+        </div>
+
+        <script type="text/javascript">
+            (function () {
+                'use strict';
+
+                // Fixed plugin id; must match Plugin.PluginId.
+                var pluginId = '9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6';
+
+                function getPage() {
+                    return document.querySelector('#configPage');
+                }
+
+                function getForm() {
+                    return document.querySelector('.configForm');
+                }
+
+                // string[] -> textarea text. One entry per line.
+                function arrayToText(value) {
+                    return Array.isArray(value) ? value.join('\n') : '';
+                }
+
+                // textarea text -> string[]. Trim, drop blank lines, keep order.
+                function textToArray(value) {
+                    if (!value) {
+                        return [];
+                    }
+
+                    return value
+                        .split('\n')
+                        .map(function (item) { return item.trim(); })
+                        .filter(function (item) { return item.length > 0; });
+                }
+
+                // Health strings come from the server, so they are written with textContent
+                // (never innerHTML) to keep a crafted status from injecting markup.
+                function renderHealth(isHealthy, status) {
+                    var healthy = isHealthy === true;
+                    var badge = document.querySelector('#healthBadge');
+                    var text = document.querySelector('#healthStatus');
+
+                    if (badge) {
+                        badge.textContent = healthy ? '正常' : '未生效';
+                        badge.style.backgroundColor = healthy ? 'rgba(76,175,80,0.18)' : 'rgba(244,67,54,0.18)';
+                        badge.style.color = healthy ? '#2e7d32' : '#c62828';
+                    }
+
+                    if (text) {
+                        text.textContent = typeof status === 'string' ? status : '';
+                    }
+                }
+
+                function renderConfig(config) {
+                    config = config || {};
+
+                    var enabled = document.querySelector('#enabled');
+                    var verbose = document.querySelector('#verboseLogging');
+                    var prefixes = document.querySelector('#allowedPathPrefixes');
+                    var extensions = document.querySelector('#extraAllowedExtensions');
+
+                    if (enabled) {
+                        enabled.checked = config.Enabled !== false;
+                    }
+
+                    if (verbose) {
+                        verbose.checked = config.VerboseLogging === true;
+                    }
+
+                    if (prefixes) {
+                        prefixes.value = arrayToText(config.AllowedPathPrefixes);
+                    }
+
+                    if (extensions) {
+                        extensions.value = arrayToText(config.ExtraAllowedExtensions);
+                    }
+
+                    renderHealth(config.IsHealthy, config.HealthStatus);
+                }
+
+                function onPageShow() {
+                    Dashboard.showLoadingMsg();
+
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        renderConfig(config);
+                        Dashboard.hideLoadingMsg();
+                    }, function () {
+                        Dashboard.hideLoadingMsg();
+                        renderHealth(false, '无法读取插件配置，请查看服务端日志。');
+                    });
+                }
+
+                function onSubmit(e) {
+                    e.preventDefault();
+
+                    var page = getPage();
+                    if (!page || page.classList.contains('is-submitting')) {
+                        return false;
+                    }
+
+                    page.classList.add('is-submitting');
+                    Dashboard.showLoadingMsg();
+
+                    // Read-modify-write: keep the server-side fields this page does not edit.
+                    ApiClient.getPluginConfiguration(pluginId).then(function (config) {
+                        config = config || {};
+
+                        var enabled = document.querySelector('#enabled');
+                        var verbose = document.querySelector('#verboseLogging');
+                        var prefixes = document.querySelector('#allowedPathPrefixes');
+                        var extensions = document.querySelector('#extraAllowedExtensions');
+
+                        config.Enabled = enabled ? enabled.checked : true;
+                        config.VerboseLogging = verbose ? verbose.checked : false;
+                        config.AllowedPathPrefixes = prefixes ? textToArray(prefixes.value) : [];
+                        config.ExtraAllowedExtensions = extensions ? textToArray(extensions.value) : [];
+
+                        return ApiClient.updatePluginConfiguration(pluginId, config).then(function (result) {
+                            Dashboard.processPluginConfigurationUpdateResult(result);
+                        });
+                    }).then(function () {
+                        Dashboard.hideLoadingMsg();
+                        page.classList.remove('is-submitting');
+                    }, function () {
+                        Dashboard.hideLoadingMsg();
+                        page.classList.remove('is-submitting');
+                    });
+
+                    return false;
+                }
+
+                var page = getPage();
+                if (page) {
+                    page.addEventListener('pageshow', onPageShow);
+                }
+
+                var form = getForm();
+                if (form) {
+                    form.addEventListener('submit', onSubmit);
+                }
+            })();
+        </script>
+    </div>
+</body>
+</html>

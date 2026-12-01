@@ -16,21 +16,21 @@ using MediaBrowser.Providers.MediaInfo;
 // so this harness is how we prove the new code keeps producing File/mp4 for real media.
 internal static class Program
 {
-    private const string JfBin = "/jfbin";
     private static int _failures;
-    private static string _outDir = "/out";
+    private static string _outDir = "out";
     private static Assembly _plugin = null!;
 
     private static int Main(string[] args)
     {
-        _outDir = args.Length > 0 ? args[0] : "/out";
-        var tsv = args.Length > 1 ? args[1] : "/data/db-items3.tsv";
+        _outDir = args.Length > 0 ? args[0] : ResolveDir("STRMFIX_OUT", "out");
+        var tsv = args.Length > 1 ? args[1] : Path.Combine(Path.GetTempPath(), "db-items3.tsv");
+        var jfBin = args.Length > 2 ? args[2] : ResolveDir("STRMFIX_JFBIN", "jfbin");
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Console.Error.WriteLine(e.ExceptionObject);
 
         AssemblyLoadContext.Default.Resolving += (ctx, name) =>
         {
-            foreach (var dir in new[] { JfBin, _outDir })
+            foreach (var dir in new[] { jfBin, _outDir })
             {
                 var candidate = Path.Combine(dir, name.Name + ".dll");
                 if (File.Exists(candidate))
@@ -51,6 +51,39 @@ internal static class Program
         return _failures == 0 ? 0 : 1;
     }
 
+    /// <summary>
+    /// Resolves <paramref name="leaf"/> under the repository root, honouring the environment
+    /// override the other harnesses use so the suite runs on any platform without container mounts.
+    /// </summary>
+    private static string ResolveDir(string envVar, string leaf)
+    {
+        var overridden = Environment.GetEnvironmentVariable(envVar);
+        if (!string.IsNullOrWhiteSpace(overridden) && Directory.Exists(overridden))
+        {
+            return Path.GetFullPath(overridden);
+        }
+
+        return Path.GetFullPath(Path.Combine(RepoRoot(), leaf));
+    }
+
+    /// <summary>Walks up from the test binary until it finds the repository root.</summary>
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (Directory.Exists(Path.Combine(dir.FullName, "src4")) ||
+                File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        return AppContext.BaseDirectory;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static void Run(string tsvPath)
     {
@@ -67,13 +100,13 @@ internal static class Program
         foreach (var line in File.ReadLines(tsvPath))
         {
             var p = line.TrimEnd('\n').Split('|');
-            if (p.Length >= 4 && p[3].StartsWith("/volume2/CloudNAS/", StringComparison.Ordinal))
+            if (p.Length >= 4 && Path.IsPathRooted(p[3]))
             {
                 rows.Add((p[0], p[1], p[3]));
             }
         }
 
-        Console.WriteLine($"real18: {rows.Count} library entries with an absolute CloudNAS target");
+        Console.WriteLine($"real18: {rows.Count} library entries with an absolute local target");
 
         var tested = 0;
         foreach (var (id, strm, target) in rows)

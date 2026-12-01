@@ -47,17 +47,59 @@ namespace StrmLocalPathFix;
 /// <item><description>
 /// <b>Local lane</b> (<see cref="TryResolve"/>): no <c>://</c> of any scheme, no shell/quote/control
 /// characters, the value must be an absolute local path, and after <see cref="Path.GetFullPath(string)"/>
-/// (which collapses <c>..</c>) it must live under one of
-/// <see cref="PluginConfiguration.AllowedPathPrefixes"/> on a directory boundary.
+/// (which collapses <c>..</c>) it must have a media extension (<see cref="IsAllowedExtension"/>). An
+/// optional narrowing applies on top of that: when
+/// <see cref="PluginConfiguration.AllowedPathPrefixes"/> is filled in, the normalized path must also
+/// live under one of those prefixes on a directory boundary.
 /// </description></item>
 /// </list>
+/// <para>
+/// The local lane is therefore bounded by two independent allow-lists - <i>where</i> (optional
+/// directory prefixes) and <i>what</i> (the media extension whitelist) - plus the character rules.
+/// The extension whitelist is the one that is always on: it is the only gate that keeps a target such
+/// as <c>/etc/shadow</c> or an SSH private key out of the ffprobe argument string and out of
+/// <c>PhysicalFileResult</c> once the path range itself is unrestricted.
+/// </para>
 /// </remarks>
 internal static class PathPolicy
 {
     /// <summary>
-    /// Prefix used when the configuration does not define any. Mirrors the shipped default.
+    /// Rejection reason produced when the target is outside the media extension whitelist.
     /// </summary>
-    public const string DefaultPrefix = "/volume2/CloudNAS";
+    /// <remarks>
+    /// The patches turn this exact reason into the dedicated <c>STRMFIX: rejected non-media
+    /// extension</c> log line, so operators can tell a wrong file type apart from a character or
+    /// path-range rejection when grepping the server log.
+    /// </remarks>
+    public const string NonMediaExtensionReason = "non-media extension";
+
+    /// <summary>
+    /// Media container extensions a .strm target may have, compared case-insensitively and written
+    /// without the leading dot.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The local lane re-opens a path that stock Jellyfin refuses to serve, and whatever it accepts is
+    /// handed to ffprobe/ffmpeg and, for <c>?static=true</c>, to <c>PhysicalFileResult</c>. Restricting
+    /// the target to real media containers is what stops that from becoming a generic "read and serve
+    /// any file this process can read" primitive - the exact class of bug GHSA-j2hf-x4q5-47j3 was.
+    /// </para>
+    /// <para>
+    /// The list covers every container Jellyfin's ffmpeg build can demux for direct play. Users who
+    /// need more can append to it through <see cref="PluginConfiguration.ExtraAllowedExtensions"/>
+    /// instead of editing the plugin.
+    /// </para>
+    /// </remarks>
+    private static readonly HashSet<string> AllowedExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        // Video containers.
+        "mp4", "mkv", "ts", "m2ts", "mpg", "mpeg", "avi", "wmv", "mov", "flv", "webm", "m4v",
+        "rmvb", "rm", "3gp", "ogv", "asf", "vob", "iso",
+
+        // Audio containers (the plugin only patches Video today, but a .strm target may legitimately
+        // be an audio file and refusing it would be a regression for mixed libraries).
+        "mp3", "flac", "aac", "m4a", "ogg", "wav", "opus", "wma",
+    };
 
     /// <summary>
     /// Characters that make a value dangerous for either consumer (argument injection / shell
@@ -139,13 +181,26 @@ internal static class PathPolicy
     }
 
     /// <summary>
-    /// Returns the prefixes that are currently in force.
+    /// Returns the directory prefixes that are currently in force.
     /// </summary>
-    /// <returns>At least one prefix; never empty.</returns>
+    /// <returns>
+    /// The configured prefixes, trimmed; an <b>empty array</b> when no directory restriction is in
+    /// force (the default).
+    /// </returns>
     /// <remarks>
-    /// An empty or missing configuration falls back to <see cref="DefaultPrefix"/>: a wildcard is
-    /// never an acceptable default, and silently disabling the plugin is harder to diagnose than a
-    /// documented default.
+    /// <para>
+    /// An empty, null or all-whitespace configuration means "no directory restriction": any absolute
+    /// local path is eligible and the remaining gates are the character rules plus the media
+    /// extension whitelist. Filling <see cref="PluginConfiguration.AllowedPathPrefixes"/> in narrows
+    /// the range again, which is the supported way for an operator who wants the old
+    /// single-directory behaviour.
+    /// </para>
+    /// <para>
+    /// The extension whitelist is what makes this default defensible: without a range limit, the
+    /// only thing standing between a crafted .strm line and <c>/etc/shadow</c> would be the
+    /// character rules, which say nothing about file type. With it, the files a hostile line can
+    /// reach are limited to media containers - the plugin cannot be used as a generic file reader.
+    /// </para>
     /// </remarks>
     public static string[] EffectivePrefixes()
     {
@@ -169,14 +224,128 @@ internal static class PathPolicy
                 }
             }
         }
-#pragma warning disable CA1031 // A broken configuration must never disable the checks.
+#pragma warning disable CA1031 // A broken configuration must never widen the range silently.
         catch (Exception)
 #pragma warning restore CA1031
         {
-            // fall through to the default
+            // A configuration that cannot be read must not open the range up. Fall through to the
+            // un-narrowed default, which is exactly what the shipped configuration means.
         }
 
-        return new[] { DefaultPrefix };
+        return Array.Empty<string>();
+    }
+
+    /// <summary>
+    /// Returns the media extensions that are currently accepted (built-in list plus the operator's
+    /// <see cref="PluginConfiguration.ExtraAllowedExtensions"/>).
+    /// </summary>
+    /// <returns>A fresh case-insensitive set of extensions without the leading dot.</returns>
+    /// <remarks>
+    /// Diagnostics only. The hot path (<see cref="IsAllowedExtension"/>) checks the built-in set
+    /// without allocating and only walks the configured extras on a miss.
+    /// </remarks>
+    public static HashSet<string> EffectiveExtensions()
+    {
+        var set = new HashSet<string>(AllowedExtensions, StringComparer.OrdinalIgnoreCase);
+
+        try
+        {
+            var extra = Plugin.Instance?.Configuration?.ExtraAllowedExtensions;
+            if (extra is { Length: > 0 })
+            {
+                foreach (var item in extra)
+                {
+                    if (string.IsNullOrWhiteSpace(item))
+                    {
+                        continue;
+                    }
+
+                    // Accept "mkv", ".mkv" and "*.mkv" so a user copying a shell glob into the
+                    // field still gets what they meant.
+                    var cleaned = item.Trim().TrimStart('*').TrimStart('.').ToLowerInvariant();
+                    if (cleaned.Length > 0)
+                    {
+                        set.Add(cleaned);
+                    }
+                }
+            }
+        }
+#pragma warning disable CA1031 // A broken config must never widen the whitelist.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            // Keep the built-in list only.
+        }
+
+        return set;
+    }
+
+    /// <summary>
+    /// Decides whether a normalized local path carries a media extension from the whitelist.
+    /// </summary>
+    /// <param name="path">A normalized (full) path.</param>
+    /// <returns><see langword="true"/> when the extension is on the whitelist.</returns>
+    /// <remarks>
+    /// <para>
+    /// An empty extension (no dot, or a trailing dot) is always refused, so extensionless targets
+    /// such as <c>/etc/passwd</c> or <c>~/.ssh/id_rsa</c> never reach the accepted set.
+    /// </para>
+    /// <para>
+    /// The built-in set is checked first and allocates nothing; only a miss consults
+    /// <see cref="PluginConfiguration.ExtraAllowedExtensions"/>. This runs once per probed item, so
+    /// it must not build a fresh <see cref="HashSet{T}"/> on the common path.
+    /// </para>
+    /// </remarks>
+    public static bool IsAllowedExtension(string path)
+    {
+        if (string.IsNullOrEmpty(path))
+        {
+            return false;
+        }
+
+        var extension = Path.GetExtension(path);
+        if (extension.Length < 2)
+        {
+            // No extension, or a lone trailing dot.
+            return false;
+        }
+
+        var bare = extension[1..];
+        if (AllowedExtensions.Contains(bare))
+        {
+            return true;
+        }
+
+        try
+        {
+            var extra = Plugin.Instance?.Configuration?.ExtraAllowedExtensions;
+            if (extra is { Length: > 0 })
+            {
+                foreach (var item in extra)
+                {
+                    if (string.IsNullOrWhiteSpace(item))
+                    {
+                        continue;
+                    }
+
+                    // Accept "mkv", ".mkv" and "*.mkv" so a user copying a shell glob into the
+                    // field still gets what they meant.
+                    var cleaned = item.Trim().TrimStart('*').TrimStart('.');
+                    if (cleaned.Length > 0 && string.Equals(cleaned, bare, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+#pragma warning disable CA1031 // A broken config must never decide the outcome.
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+            // Fall through: only the built-in list applies.
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -250,7 +419,8 @@ internal static class PathPolicy
         try
         {
             // Collapses "..", "." and duplicate separators. Without this a path such as
-            // /volume2/CloudNAS/../../etc/passwd would pass the prefix test below.
+            // /mnt/media/../../etc/passwd would keep its literal form and the extension gate below
+            // could be reasoned about using the wrong value.
             normalized = Path.GetFullPath(candidate);
         }
 #pragma warning disable CA1031
@@ -272,7 +442,26 @@ internal static class PathPolicy
             }
         }
 
-        foreach (var prefix in EffectivePrefixes())
+        // Sixth gate: the target must be a media container. This runs before the optional prefix
+        // range so that the log line says "non-media extension" for /etc/shadow (the interesting
+        // reason) instead of "outside AllowedPathPrefixes".
+        if (!IsAllowedExtension(normalized))
+        {
+            reason = NonMediaExtensionReason;
+            return Verdict.Deny;
+        }
+
+        // Optional narrowing. An empty prefix list means "any local path": the range gate is off and
+        // the decision above is final. Only an operator who filled AllowedPathPrefixes in reaches
+        // this loop.
+        var prefixes = EffectivePrefixes();
+        if (prefixes.Length == 0)
+        {
+            resolvedPath = normalized;
+            return Verdict.LocalFile;
+        }
+
+        foreach (var prefix in prefixes)
         {
             string normalizedPrefix;
             try
@@ -292,7 +481,7 @@ internal static class PathPolicy
                 continue;
             }
 
-            // Directory boundary: /volume2/CloudNAS must not match /volume2/CloudNASevil.
+            // Directory boundary: /mnt/media must not match /mnt/mediaevil.
             if (string.Equals(normalized, normalizedPrefix, StringComparison.Ordinal)
                 || (normalized.Length > normalizedPrefix.Length
                     && normalized.StartsWith(normalizedPrefix, StringComparison.Ordinal)

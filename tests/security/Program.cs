@@ -12,10 +12,25 @@ using Microsoft.Extensions.Logging;
 
 internal static class Program
 {
-    private const string JfBin = "/jfbin";
-    private const string SelfTestDir = "/volume2/CloudNAS/115/Emby/.strmfix-selftest";
-    private const string RealMp4 = "/volume2/CloudNAS/115/Emby/エスワン ナンバーワンスタイル/SSNI-520/SSNI-520.mp4";
+    // Sanitised fixture tree. The corpus below exercises the same three properties the original
+    // private-path corpus did - directory boundary, traversal, prefix spoofing - against the
+    // documented example roots, so the assertions keep their exact meaning:
+    //   /mnt/media        the documented example library root (AllowedPathPrefixes example)
+    //   /media/library    a second example root, used for the "outside the range" cases
+    // These are corpus *strings*: they are fed to PathPolicy and never need to exist on disk.
+    private const string ExampleRoot = "/mnt/media";
+    private const string ExampleRoot2 = "/media/library";
+    private const string ExampleStudio = "Example Studio";
+    private const string ExampleCode = "EXAMPLE-001";
+    private const string RealMp4 = ExampleRoot + "/" + ExampleStudio + "/" + ExampleCode + "/" + ExampleCode + ".mp4";
     private const string Payload = "file:///etc/hostname\" -o \"/tmp/injtest2/out.txt";
+
+    // The .strm files the suite actually creates live in a real writable directory; only the corpus
+    // above is a path literal. Override with STRMFIX_SELFTEST to run against a specific tree.
+    private static readonly string SelfTestDir =
+        Environment.GetEnvironmentVariable("STRMFIX_SELFTEST") is { Length: > 0 } overridden
+            ? Path.GetFullPath(overridden)
+            : Path.Combine(Path.GetTempPath(), ".strmfix-selftest");
 
     private static int _failures;
     private static readonly List<string> Sink = new();
@@ -24,17 +39,24 @@ internal static class Program
     private static Type _patchType = null!;
     private static MethodInfo _prefix = null!;
     private static MethodInfo _postfix = null!;
+    private static Type _configType = null!;
+    private static object _config = null!;
 
     private static int Main(string[] args)
     {
-        _outDir = args.Length > 0 ? args[0] : "/out";
+        _outDir = args.Length > 0 ? args[0] : ResolveDir("STRMFIX_OUT", "out");
         var mode = args.Length > 1 ? args[1] : "after";
+
+        // The Jellyfin assemblies and the built plugin live next to the repo on every platform the
+        // suite runs on, so resolve them relative to the repo root instead of the old container
+        // mounts (/jfbin, /out). An explicit argument or STRMFIX_JFBIN still wins.
+        var jfBin = args.Length > 2 ? args[2] : ResolveDir("STRMFIX_JFBIN", "jfbin");
 
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Console.Error.WriteLine(e.ExceptionObject);
 
         AssemblyLoadContext.Default.Resolving += (ctx, name) =>
         {
-            foreach (var dir in new[] { JfBin, _outDir })
+            foreach (var dir in new[] { jfBin, _outDir })
             {
                 var candidate = Path.Combine(dir, name.Name + ".dll");
                 if (File.Exists(candidate))
@@ -54,6 +76,15 @@ internal static class Program
         pluginType.GetProperty("Log", BindingFlags.Public | BindingFlags.Static)!
             .SetValue(null, loggerFactory.CreateLogger("StrmLocalPathFix"));
 
+        // PathPolicy reads AllowedPathPrefixes / ExtraAllowedExtensions through Plugin.Instance. The
+        // real Plugin ctor needs IApplicationPaths + IXmlSerializer, so seed the singleton the way
+        // the runtime would: an uninitialized Plugin instance with its _configuration field filled.
+        // This is what lets the suite drive the *configuration* surface (the new default, the
+        // optional narrowing, the extra extensions) instead of only the compiled-in defaults.
+        _configType = _plugin.GetType("StrmLocalPathFix.PluginConfiguration", true)!;
+        _config = Activator.CreateInstance(_configType)!;
+        SeedPluginInstance(pluginType, _config);
+
         _patchType = _plugin.GetType("StrmLocalPathFix.Patches.ProbeProviderPatch", true)!;
         _prefix = _patchType.GetMethod("Prefix", BindingFlags.Public | BindingFlags.Static)!;
         _postfix = _plugin.GetType("StrmLocalPathFix.Patches.BaseItemPatch", true)!
@@ -69,8 +100,14 @@ internal static class Program
 
         File.WriteAllText(injStrm, Payload + "\n");
         File.WriteAllText(passwdStrm, "/etc/passwd\n");
-        File.WriteAllText(travStrm, "/volume2/CloudNAS/../../etc/passwd\n");
-        File.WriteAllText(evilStrm, "/volume2/CloudNASevil/x.mp4\n");
+
+        // Traversal: starting inside the example root, climbing out of it. On Unix this normalizes
+        // to /etc/passwd; on Windows to C:\etc\passwd. Either way the point is that ".." is collapsed
+        // before the range test, which is exactly what the private-path original asserted.
+        File.WriteAllText(travStrm, ExampleRoot + "/../../etc/passwd\n");
+
+        // Prefix spoofing: a sibling directory that merely *starts with* the allowed prefix string.
+        File.WriteAllText(evilStrm, ExampleRoot + "evil/x.mp4\n");
         File.WriteAllText(normalStrm, "\t " + normalMp4 + " \r\n# comment\nhttp://example.com/other.mp4\n");
         File.WriteAllBytes(normalMp4, new byte[4096]);
 
@@ -118,7 +155,7 @@ internal static class Program
 
     private static void RunAfter(string injStrm, string passwdStrm, string travStrm, string evilStrm, string normalStrm, string normalMp4)
     {
-        Console.WriteLine("--- AFTER (v1.2.0.0, PathPolicy enforced + remote scheme fast lane) ---");
+        Console.WriteLine("--- AFTER (v1.3.0.0, PathPolicy enforced: 5 character/path gates + media extension whitelist) ---");
 
         var policy = _plugin.GetType("StrmLocalPathFix.PathPolicy", true)!;
         var tryResolve = policy.GetMethod("TryResolve", BindingFlags.Public | BindingFlags.Static)!;
@@ -158,11 +195,11 @@ internal static class Program
         }
 
         // v1.2: the four schemes stock Jellyfin accepts must take the remote fast lane.
-        Remote("http", "http://127.0.0.1:18096/S1%20NO.1%20STYLE/SNIS-110/SNIS-110-C.mp4");
+        Remote("http", "http://127.0.0.1:18096/Example%20Studio/EXAMPLE-001/EXAMPLE-001.mp4");
         Remote("https", "https://example.com/a.mp4");
         Remote("rtsp", "rtsp://example.com:554/stream");
         Remote("rtp", "rtp://example.com:5004/stream");
-        Remote("HTTP uppercase", "HTTP://127.0.0.1:18096/S1%20NO.1%20STYLE/SNIS-129/SNIS-129-C.mp4");
+        Remote("HTTP uppercase", "HTTP://127.0.0.1:18096/Example%20Studio/EXAMPLE-002/EXAMPLE-002.mp4");
         Remote("RTSP mixed case", "RtSp://example.com:554/stream");
 
         // v1.2: every other scheme must still be denied (B1 defence line).
@@ -177,16 +214,103 @@ internal static class Program
         Check("remote lane cannot smuggle semicolons: Classify == Deny",
             VerdictOf("http://127.0.0.1:18096/a.mp4;id"), "Deny");
 
-        Policy("injection", Payload, false, "forbidden character");
-        Policy("absolute /etc/passwd", "/etc/passwd", false, "outside AllowedPathPrefixes");
-        Policy("traversal", "/volume2/CloudNAS/../../etc/passwd", false, "outside AllowedPathPrefixes");
-        Policy("prefix boundary", "/volume2/CloudNASevil/x.mp4", false, "outside AllowedPathPrefixes");
-        Policy("double quote only", "/volume2/CloudNAS/a\"b.mp4", false, "forbidden character");
-        Policy("semicolon", "/volume2/CloudNAS/a;b.mp4", false, "forbidden character");
-        Policy("newline", "/volume2/CloudNAS/a\nb.mp4", false, "control character");
-        Policy("relative", "115/Emby/x.mp4", false, "not an absolute local path");
+        var effectivePrefixes = policy.GetMethod("EffectivePrefixes", BindingFlags.Public | BindingFlags.Static)!;
+        var configPrefixes = _configType.GetProperty("AllowedPathPrefixes")!;
+        var configExtra = _configType.GetProperty("ExtraAllowedExtensions")!;
+
+        void WithConfig(string[]? prefixes, string[]? extra, Action body)
+        {
+            var savedPrefixes = (string[])configPrefixes.GetValue(_config)!;
+            var savedExtra = (string[])configExtra.GetValue(_config)!;
+            try
+            {
+                configPrefixes.SetValue(_config, prefixes ?? Array.Empty<string>());
+                configExtra.SetValue(_config, extra ?? Array.Empty<string>());
+                body();
+            }
+            finally
+            {
+                configPrefixes.SetValue(_config, savedPrefixes);
+                configExtra.SetValue(_config, savedExtra);
+            }
+        }
+
+        // ---- 1. Shipped default: no directory restriction, the media whitelist is the gate ----
+        Check("default: EffectivePrefixes empty => no directory restriction",
+            ((string[])effectivePrefixes.Invoke(null, null)!).Length, 0);
+
         Policy("normal fixture", normalMp4, true);
         Policy("real library entry", RealMp4, true);
+
+        // 1a. Whitelisted containers are accepted, case-insensitively.
+        foreach (var ext in new[] { "mp4", "mkv", "ts", "m2ts", "mpg", "mpeg", "avi", "wmv", "mov", "flv", "webm", "m4v", "rmvb", "rm", "3gp", "ogv", "asf", "vob", "iso", "mp3", "flac", "aac", "m4a", "ogg", "wav", "opus", "wma" })
+        {
+            Policy($"media .{ext}", ExampleRoot + "/x." + ext, true);
+        }
+
+        Policy("media .MP4 uppercase", ExampleRoot + "/x.MP4", true);
+        Policy("media .MkV mixed case", ExampleRoot + "/x.MkV", true);
+        Policy("media in a dotted directory name", ExampleRoot + "/Movie.2024/x.mkv", true);
+
+        // 1b. Everything else is refused by the extension gate, before the optional range gate.
+        Policy("absolute /etc/passwd", "/etc/passwd", false, "non-media extension");
+        Policy("absolute /etc/shadow", "/etc/shadow", false, "non-media extension");
+        Policy("ssh private key", "/home/jellyfin/.ssh/id_rsa", false, "non-media extension");
+        Policy("ssh private key (root)", "/root/.ssh/id_rsa", false, "non-media extension");
+        Policy("extensionless file", ExampleRoot + "/movie", false, "non-media extension");
+        Policy("extensionless in library", ExampleRoot + "/Example Studio/EXAMPLE-001/EXAMPLE-001", false, "non-media extension");
+        Policy(".txt file", ExampleRoot + "/notes.txt", false, "non-media extension");
+        Policy(".txt beside real media", ExampleRoot + "/Example Studio/notes.txt", false, "non-media extension");
+        Policy(".json file", ExampleRoot + "/library.json", false, "non-media extension");
+        Policy(".pem file", ExampleRoot + "/server.pem", false, "non-media extension");
+        Policy("trailing dot", ExampleRoot + "/movie.", false, "non-media extension");
+
+        // 1c. Character gates still run first, on sanitised equivalents of the original corpus.
+        Policy("injection", Payload, false, "forbidden character");
+        Policy("double quote only", ExampleRoot + "/a\"b.mp4", false, "forbidden character");
+        Policy("single quote", ExampleRoot + "/a'b.mp4", false, "forbidden character");
+        Policy("backtick", ExampleRoot + "/a`b.mp4", false, "forbidden character");
+        Policy("semicolon", ExampleRoot + "/a;b.mp4", false, "forbidden character");
+        Policy("pipe", ExampleRoot + "/a|b.mp4", false, "forbidden character");
+        Policy("dollar", ExampleRoot + "/a$b.mp4", false, "forbidden character");
+        Policy("newline", ExampleRoot + "/a\nb.mp4", false, "control character");
+        Policy("carriage return", ExampleRoot + "/a\rb.mp4", false, "control character");
+        Policy("NUL", ExampleRoot + "/a\0b.mp4", false, "control character");
+        Policy("relative", "media/x.mp4", false, "not an absolute local path");
+        Policy("relative bare filename", "x.mp4", false, "not an absolute local path");
+
+        // ---- 2. Optional narrowing: AllowedPathPrefixes restores the v1.2 range behaviour ----
+        // This block carries the semantics of the three original private-path cases:
+        //   directory boundary, traversal, and prefix spoofing.
+        WithConfig(new[] { ExampleRoot }, null, () =>
+        {
+            Policy("narrowed: inside the root", ExampleRoot + "/x.mp4", true);
+            Policy("narrowed: inside a subdirectory", ExampleRoot + "/Example Studio/EXAMPLE-001/EXAMPLE-001.mp4", true);
+            Policy("narrowed: other example root now out of range", ExampleRoot2 + "/x.mp4", false, "outside AllowedPathPrefixes");
+
+            // Prefix spoofing: a sibling whose name *starts with* the prefix string.
+            Policy("narrowed: prefix boundary (sibling dir)", ExampleRoot + "evil/x.mp4", false, "outside AllowedPathPrefixes");
+
+            // Traversal out of the root. Two shapes, because the two gates fire in a fixed order:
+            // a non-media target loses at the extension gate...
+            Policy("narrowed: traversal to /etc/passwd", ExampleRoot + "/../../etc/passwd", false, "non-media extension");
+
+            // ...and a media target gets past it and is then caught by the range gate, which is the
+            // assertion the original test was really about (".." must be collapsed before the range
+            // test). /library/a.mp4 is the normalized result of /mnt/media/../library/a.mp4.
+            Policy("narrowed: traversal to a media file outside", ExampleRoot + "/../library/a.mp4", false, "outside AllowedPathPrefixes");
+            Policy("narrowed: traversal escaping and returning", ExampleRoot + "/sub/../../library/a.mp4", false, "outside AllowedPathPrefixes");
+        });
+
+        // ---- 3. ExtraAllowedExtensions widens the whitelist without touching the code ----
+        WithConfig(null, new[] { "xyz", "*.qsv", ".qtx" }, () =>
+        {
+            Policy("extra ext: xyz", ExampleRoot + "/a.xyz", true);
+            Policy("extra ext: qsv (glob form)", ExampleRoot + "/a.QSV", true);
+            Policy("extra ext: qtx (dotted form)", ExampleRoot + "/a.qtx", true);
+            Policy("extra ext: .txt still refused", ExampleRoot + "/a.txt", false, "non-media extension");
+            Policy("extra ext: no directory restriction still in force", "/srv/other/a.xyz", true);
+        });
 
         // ---- Prefix: injection must be rejected and must not publish anything ----
         Sink.Clear();
@@ -206,23 +330,56 @@ internal static class Program
         var stalePasswd = vPasswd.ShortcutPath;
         _prefix.Invoke(null, new object[] { vPasswd });
         Check("absolute /etc/passwd: ShortcutPath untouched", vPasswd.ShortcutPath, stalePasswd);
-        Check("absolute /etc/passwd: rejected log", Sink.Any(s => s.Contains("rejected unsafe strm line")), true);
+        Check("absolute /etc/passwd: extension rejection logged",
+            Sink.Any(s => s.Contains("STRMFIX: rejected non-media extension", StringComparison.Ordinal)), true);
+
+        // The dedicated log line is what lets an operator tell "wrong file type" apart from
+        // "hostile characters" / "out of range" when grepping the server log.
+        Sink.Clear();
+        var vShadow = NewVideo(Path.Combine(SelfTestDir, "shadow.strm"));
+        File.WriteAllText(Path.Combine(SelfTestDir, "shadow.strm"), "/etc/shadow\n");
+        var staleShadow = vShadow.ShortcutPath;
+        _prefix.Invoke(null, new object[] { vShadow });
+        Check("/etc/shadow: ShortcutPath untouched", vShadow.ShortcutPath, staleShadow);
+        Check("/etc/shadow: logged as non-media extension",
+            Sink.Any(s => s.Contains("STRMFIX: rejected non-media extension", StringComparison.Ordinal)), true);
+
+        // A real media file outside any library root must be accepted under the shipped default,
+        // which is the whole point of dropping the hard-coded prefix.
+        Sink.Clear();
+        var elsewhereMp4 = Path.Combine(SelfTestDir, "elsewhere.mp4");
+        File.WriteAllBytes(elsewhereMp4, new byte[512]);
+        var elsewhereStrm = Path.Combine(SelfTestDir, "elsewhere.strm");
+        File.WriteAllText(elsewhereStrm, elsewhereMp4 + "\n");
+        var vElsewhere = NewVideo(elsewhereStrm);
+        _prefix.Invoke(null, new object[] { vElsewhere });
+        Check("default policy: media file outside any prefix accepted", vElsewhere.ShortcutPath, Path.GetFullPath(elsewhereMp4));
 
         Sink.Clear();
         var vTrav = NewVideo(travStrm);
         var staleTrav = vTrav.ShortcutPath;
         _prefix.Invoke(null, new object[] { vTrav });
         Check("traversal: ShortcutPath untouched", vTrav.ShortcutPath, staleTrav);
+        Check("traversal: rejected before any path is published", Sink.Any(s => s.Contains("STRMFIX: rejected")), true);
 
-        Sink.Clear();
-        var vEvil = NewVideo(evilStrm);
-        var staleEvil = vEvil.ShortcutPath;
-        _prefix.Invoke(null, new object[] { vEvil });
-        Check("prefix boundary: ShortcutPath untouched", vEvil.ShortcutPath, staleEvil);
+        // Prefix spoofing only has meaning while a range is configured. Under the shipped default
+        // (no AllowedPathPrefixes) a sibling directory is a legitimate location for a media file, so
+        // the assertion is made with the narrowing turned on - that is what the boundary test is
+        // about, not the literal spelling of the directory.
+        WithConfig(new[] { ExampleRoot }, null, () =>
+        {
+            Sink.Clear();
+            var vEvil = NewVideo(evilStrm);
+            var staleEvil = vEvil.ShortcutPath;
+            _prefix.Invoke(null, new object[] { vEvil });
+            Check("prefix boundary: ShortcutPath untouched", vEvil.ShortcutPath, staleEvil);
+            Check("prefix boundary: logged as out of range",
+                Sink.Any(s => s.Contains("outside AllowedPathPrefixes", StringComparison.Ordinal)), true);
+        });
 
         // ---- Prefix: the four remote schemes must be handed back to stock Jellyfin (return true) ----
         var remoteStrm = Path.Combine(SelfTestDir, "remote-http.strm");
-        const string RemoteUrl = "http://127.0.0.1:18096/S1%20NO.1%20STYLE/SNIS-110/SNIS-110-C.mp4";
+        const string RemoteUrl = "http://127.0.0.1:18096/Example%20Studio/EXAMPLE-001/EXAMPLE-001.mp4";
         File.WriteAllText(remoteStrm, RemoteUrl + "\n");
 
         Sink.Clear();
@@ -259,7 +416,9 @@ internal static class Program
         Check("normal: no rejection logged", Sink.Any(s => s.Contains("rejected unsafe")), false);
 
         // ---- Prefix: real library entry ----
-        var realStrm = "/mnt/ssd/STRM/エスワン ナンバーワンスタイル/SSNI-520/SSNI-520.strm";
+        // Points at the sanitised example entry (Example Studio / EXAMPLE-001). It only runs when
+        // that layout happens to exist on the machine executing the suite.
+        var realStrm = ExampleRoot2 + "/" + ExampleStudio + "/" + ExampleCode + "/" + ExampleCode + ".strm";
         if (File.Exists(realStrm))
         {
             var vReal = NewVideo(realStrm);
@@ -268,7 +427,7 @@ internal static class Program
         }
 
         // ---- Postfix: defence in depth ----
-        void PostfixRejects(string label, string shortcutPath)
+        void PostfixRejects(string label, string shortcutPath, bool expectNonMedia = false)
         {
             var video = NewVideo(normalStrm);
             video.ShortcutPath = shortcutPath;
@@ -286,15 +445,61 @@ internal static class Program
             Check($"postfix {label}: Protocol untouched", msi.Protocol, MediaProtocol.Http);
             Check($"postfix {label}: SupportsDirectStream untouched", msi.SupportsDirectStream, false);
             Check($"postfix {label}: Container untouched", msi.Container, "strm");
+            if (expectNonMedia)
+            {
+                Check($"postfix {label}: size not published", msi.Size, null);
+            }
         }
 
+        // ---- Postfix: defence in depth ----
         Sink.Clear();
         PostfixRejects("injection", Payload);
-        PostfixRejects("/etc/passwd", "/etc/passwd");
-        PostfixRejects("traversal", "/volume2/CloudNAS/../../etc/passwd");
-        PostfixRejects("prefix boundary", "/volume2/CloudNASevil/x.mp4");
+        PostfixRejects("absolute /etc/passwd", "/etc/passwd", expectNonMedia: true);
+        PostfixRejects("absolute /etc/shadow", "/etc/shadow", expectNonMedia: true);
+        PostfixRejects("ssh private key", "/home/jellyfin/.ssh/id_rsa", expectNonMedia: true);
+        PostfixRejects("extensionless", ExampleRoot + "/movie", expectNonMedia: true);
+        PostfixRejects(".txt", ExampleRoot + "/notes.txt", expectNonMedia: true);
         Check("postfix: rejected unsafe shortcut path logged",
             Sink.Any(s => s.Contains("STRMFIX: rejected unsafe shortcut path", StringComparison.Ordinal)), true);
+        Check("postfix: non-media extension logged",
+            Sink.Any(s => s.Contains("STRMFIX: rejected non-media extension", StringComparison.Ordinal)), true);
+
+        // Traversal and prefix spoofing are range questions, so they are asserted with the narrowing
+        // on - under the shipped default neither of those paths is out of range by definition.
+        WithConfig(new[] { ExampleRoot }, null, () =>
+        {
+            Sink.Clear();
+            var travVideo = NewVideo(normalStrm);
+            travVideo.ShortcutPath = ExampleRoot + "/../library/a.mp4";
+            var travMsi = new MediaSourceInfo
+            {
+                Path = normalStrm,
+                Protocol = MediaProtocol.Http,
+                IsRemote = true,
+                Container = "strm",
+                SupportsDirectStream = false,
+                VideoType = VideoType.VideoFile,
+            };
+            _postfix.Invoke(null, new object[] { travVideo, travMsi });
+            Check("postfix traversal: Path untouched", travMsi.Path, normalStrm);
+
+            Sink.Clear();
+            var evilVideo = NewVideo(normalStrm);
+            evilVideo.ShortcutPath = ExampleRoot + "evil/x.mp4";
+            var evilMsi = new MediaSourceInfo
+            {
+                Path = normalStrm,
+                Protocol = MediaProtocol.Http,
+                IsRemote = true,
+                Container = "strm",
+                SupportsDirectStream = false,
+                VideoType = VideoType.VideoFile,
+            };
+            _postfix.Invoke(null, new object[] { evilVideo, evilMsi });
+            Check("postfix prefix boundary: Path untouched", evilMsi.Path, normalStrm);
+            Check("postfix prefix boundary: logged as out of range",
+                Sink.Any(s => s.Contains("outside AllowedPathPrefixes", StringComparison.Ordinal)), true);
+        });
 
         // ---- Postfix: a remote ShortcutPath must be left completely alone and logged as nothing ----
         Sink.Clear();
@@ -343,11 +548,12 @@ internal static class Program
         // ---- Postfix: real library entry (the regression that matters) ----
         if (File.Exists(RealMp4))
         {
-            var realVideo = NewVideo("/mnt/ssd/STRM/エスワン ナンバーワンスタイル/SSNI-520/SSNI-520.strm");
+            var realStrmPath = ExampleRoot2 + "/" + ExampleStudio + "/" + ExampleCode + "/" + ExampleCode + ".strm";
+            var realVideo = NewVideo(realStrmPath);
             realVideo.ShortcutPath = RealMp4;
             var realMsi = new MediaSourceInfo
             {
-                Path = "/mnt/ssd/STRM/エスワン ナンバーワンスタイル/SSNI-520/SSNI-520.strm",
+                Path = realStrmPath,
                 Protocol = MediaProtocol.File,
                 IsRemote = false,
                 Container = "strm",
@@ -372,6 +578,75 @@ internal static class Program
         video.IsShortcut = true;
         video.ShortcutPath = "http://127.0.0.1:18096/stale";
         return video;
+    }
+
+    /// <summary>
+    /// Seeds <c>Plugin.Instance</c> so PathPolicy reads the configuration object this suite drives.
+    /// </summary>
+    /// <remarks>
+    /// The real Plugin constructor needs IApplicationPaths + IXmlSerializer; both are only used to
+    /// locate and read the XML file, which this harness does not want. An uninitialized instance with
+    /// its <c>_configuration</c> field filled is enough for <c>Plugin.Instance.Configuration</c> and
+    /// keeps the production code path (no test hooks in the plugin) intact.
+    /// </remarks>
+    private static void SeedPluginInstance(Type pluginType, object config)
+    {
+        var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(pluginType);
+
+        var configField = FindField(pluginType, "_configuration")!;
+        var syncLockField = FindField(pluginType, "_configurationSyncLock")!;
+        syncLockField.SetValue(instance, Activator.CreateInstance(syncLockField.FieldType));
+        configField.SetValue(instance, config);
+
+        pluginType.GetField("<Instance>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static)!
+            .SetValue(null, instance);
+    }
+
+    private static FieldInfo? FindField(Type type, string name)
+    {
+        for (var current = type; current is not null; current = current.BaseType)
+        {
+            var field = current.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+            if (field is not null)
+            {
+                return field;
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Resolves <paramref name="leaf"/> under the repository root, honouring the environment
+    /// override the other harnesses use so the suite runs on any platform without container mounts.
+    /// </summary>
+    private static string ResolveDir(string envVar, string leaf)
+    {
+        var overridden = Environment.GetEnvironmentVariable(envVar);
+        if (!string.IsNullOrWhiteSpace(overridden) && Directory.Exists(overridden))
+        {
+            return Path.GetFullPath(overridden);
+        }
+
+        return Path.GetFullPath(Path.Combine(RepoRoot(), leaf));
+    }
+
+    /// <summary>Walks up from the test binary until it finds the repository root.</summary>
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (Directory.Exists(Path.Combine(dir.FullName, "src4")) ||
+                File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        return AppContext.BaseDirectory;
     }
 
     private static void Check(string name, object? actual, object? expected)

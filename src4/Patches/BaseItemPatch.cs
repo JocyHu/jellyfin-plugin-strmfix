@@ -87,11 +87,22 @@ internal static class BaseItemPatch
                     // Defence in depth: the prefix normally guarantees this, but a different plugin
                     // (or a future Jellyfin code path) could set ShortcutPath directly. Never
                     // publish it.
-                    Plugin.Log.LogWarning(
-                        "STRMFIX: rejected unsafe shortcut path: {File}: {Reason}: {Value}",
-                        item.Path,
-                        reason,
-                        PathPolicy.DescribeValue(shortcutPath));
+                    if (string.Equals(reason, PathPolicy.NonMediaExtensionReason, StringComparison.Ordinal))
+                    {
+                        Plugin.Log.LogWarning(
+                            "STRMFIX: rejected non-media extension: {File}: {Value}",
+                            item.Path,
+                            PathPolicy.DescribeValue(shortcutPath));
+                    }
+                    else
+                    {
+                        Plugin.Log.LogWarning(
+                            "STRMFIX: rejected unsafe shortcut path: {File}: {Reason}: {Value}",
+                            item.Path,
+                            reason,
+                            PathPolicy.DescribeValue(shortcutPath));
+                    }
+
                     return;
             }
 

@@ -1,0 +1,26 @@
+# check-privacy denylist -- example
+#
+# Copy this file to tools/privacy-denylist.txt (git-ignored) and add machine-specific entries.
+# One regular expression per line, matched case-insensitively against every text file in the
+# working tree. Blank lines and lines starting with '#' are ignored.
+#
+# The check script always runs a built-in list first, so this file is optional -- it exists to
+# catch values that are specific to *your* installation and must never reach the public repo.
+#
+# A missing or unreadable file is a hard error when the script is invoked with -RequireDenylist;
+# without it the built-in list alone decides the result.
+
+# --- your own storage roots ---------------------------------------------------------------
+# /volume2/my-share
+# /mnt/my-nas
+
+# --- hosts and addresses ------------------------------------------------------------------
+# \bnas\.example\.lan\b
+# \b203\.0\.113\.42\b
+
+# --- accounts and identifiers -------------------------------------------------------------
+# \bmy-jellyfin-user\b
+
+# --- credentials (keep these even if you think nothing is committed) ----------------------
+# (?i)apikey=[A-Za-z0-9]{20,}
+# eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.

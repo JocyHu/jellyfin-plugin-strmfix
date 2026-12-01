@@ -44,3 +44,9 @@ jfbin/
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Local privacy denylist (machine-specific entries). The repo ships the example only.
+tools/privacy-denylist.txt
+
+# Local test fixture root for tests/unit (first line = absolute library path).
+tests/.testroot

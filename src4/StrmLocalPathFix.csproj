@@ -9,9 +9,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
-    <Version>1.2.0.0</Version>
-    <AssemblyVersion>1.2.0.0</AssemblyVersion>
-    <FileVersion>1.2.0.0</FileVersion>
+    <Version>1.3.0.0</Version>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
+    <FileVersion>1.3.0.0</FileVersion>
     <Product>StrmLocalPathFix</Product>
     <Description>Restores local absolute path support for .strm files in Jellyfin 13.</Description>
     <DebugType>portable</DebugType>
@@ -27,6 +27,19 @@
     <!-- Shared framework types (ILogger, IServiceCollection, IHostedService) come from the ASP.NET Core
          shared framework, exactly like Jellyfin itself. Nothing from here is copied next to the plugin. -->
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Dashboard configuration page (IHasWebPages). Embedded rather than copied to disk because the
+         dashboard reads it straight out of the assembly manifest: GET /web/ConfigurationPage?name=...
+         does GetManifestResourceStream(PluginPageInfo.EmbeddedResourcePath). The resulting manifest
+         name is $(RootNamespace) + the item's relative path with dots, i.e.
+         StrmLocalPathFix.Configuration.config.html — verified by loading the built assembly and
+         printing GetManifestResourceNames().
+         The <None Remove> is redundant while EnableDefaultNoneItems is false, but it keeps the item
+         unambiguous if that flag is ever flipped back. -->
+    <None Remove="Configuration\config.html" />
+    <EmbeddedResource Include="Configuration\config.html" />
   </ItemGroup>
 
   <ItemGroup>

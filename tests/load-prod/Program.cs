@@ -11,15 +11,43 @@ using System.Threading;
 // PluginLoadContext, then the host resolves StrmFixService from DI and calls StartAsync.
 // Nothing pre-loads 0Harmony here - we want to know whether the JIT of StrmFixPatcher.Apply
 // triggers a collectible resolution of HarmonyLib before HarmonyBootstrap can move it out.
+
+// The reference assemblies live in the repository's jfbin/ on Windows and /jfbin inside the
+// Linux build container. STRMFIX_JFBIN overrides both, which is the convention DEV.md documents
+// for every harness here.
+var jfbin = Environment.GetEnvironmentVariable("STRMFIX_JFBIN");
+if (string.IsNullOrWhiteSpace(jfbin))
+{
+    jfbin = Directory.Exists("/jfbin") ? "/jfbin" : Path.Combine(RepoRoot(), "jfbin");
+}
+
+jfbin = Path.GetFullPath(jfbin);
+
 AssemblyLoadContext.Default.Resolving += (ctx, name) =>
 {
-    var c = Path.Combine("/jfbin", name.Name + ".dll");
+    var c = Path.Combine(jfbin, name.Name + ".dll");
     return File.Exists(c) ? ctx.LoadFromAssemblyPath(c) : null;
 };
 
-return Run();
+return Run(jfbin);
 
-static int Run()
+static string RepoRoot()
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir != null)
+    {
+        if (File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+        {
+            return dir.FullName;
+        }
+
+        dir = dir.Parent;
+    }
+
+    return AppContext.BaseDirectory;
+}
+
+static int Run(string jfbin)
 {
     var dir = Environment.GetEnvironmentVariable("PLUGIN_DIR");
     var failures = 0;
@@ -29,6 +57,9 @@ static int Run()
         Console.WriteLine($"  [{(ok ? "PASS" : "FAIL")}] {n}: {a} (expected {e})");
         if (!ok) failures++;
     }
+
+    Console.WriteLine($"jfbin     = {jfbin}");
+    Console.WriteLine($"plugin dir= {dir}");
 
     var plcType = typeof(Emby.Server.Implementations.Plugins.PluginLoadContext);
     var alc = (AssemblyLoadContext)Activator.CreateInstance(plcType, dir);

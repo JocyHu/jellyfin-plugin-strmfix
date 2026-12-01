@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Text.RegularExpressions;
 using System.Runtime.Loader;
 using System.Xml.Serialization;
 
@@ -13,8 +14,8 @@ internal static class Program
 
     public static int Main(string[] args)
     {
-        var outDir = args.Length > 0 ? args[0] : "/out";
-        var jfBin = args.Length > 1 ? args[1] : "/jfbin";
+        var outDir = args.Length > 0 ? args[0] : ResolveDir("STRMFIX_OUT", "out");
+        var jfBin = args.Length > 1 ? args[1] : ResolveDir("STRMFIX_JFBIN", "jfbin");
 
         AssemblyLoadContext.Default.Resolving += (context, name) =>
         {
@@ -48,8 +49,9 @@ internal static class Program
         Console.WriteLine("--- serialized (fresh) ---");
         Console.WriteLine(xml.Trim());
 
-        Check("serializes AllowedPathPrefixes element", xml.Contains("<AllowedPathPrefixes>"), true);
-        Check("serializes the default prefix", xml.Contains("<string>/volume2/CloudNAS</string>"), true);
+        Check("serializes AllowedPathPrefixes element", Regex.IsMatch(xml, @"<AllowedPathPrefixes\s*/?>"), true);
+        Check("default has no prefixes (no directory restriction)", xml.Contains("<string>/mnt/media</string>"), false);
+        Check("serializes ExtraAllowedExtensions element", Regex.IsMatch(xml, @"<ExtraAllowedExtensions\s*/?>"), true);
         Check("does not serialize IsHealthy", xml.Contains("IsHealthy"), false);
         Check("does not serialize HealthStatus", xml.Contains("HealthStatus"), false);
 
@@ -58,13 +60,13 @@ internal static class Program
         {
             var restored = serializer.Deserialize(reader)!;
             var value = Read(restored, "AllowedPathPrefixes");
-            Check("round-trip keeps prefix count", ((Array)value!).Length, 1);
-            Check("round-trip keeps prefix value", ((Array)value!).GetValue(0), "/volume2/CloudNAS");
+            Check("round-trip keeps prefix count", ((Array)value!).Length, 0);
+            Check("round-trip keeps extended suffix count", ((Array)Read(restored, "ExtraAllowedExtensions")!).Length, 0);
             Check("round-trip keeps Enabled", Read(restored, "Enabled"), true);
         }
 
-        // 3. The XML Jellyfin has on disk today (only Enabled/VerboseLogging) must still load and
-        //    fall back to the default prefix rather than an empty (allow-everything) list.
+        // 3. The XML Jellyfin has on disk today (only Enabled/VerboseLogging) must still load. The
+        //    absent array means "no directory restriction", which is the shipped default.
         const string LegacyXml =
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
             "<PluginConfiguration xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\">\n" +
@@ -77,13 +79,14 @@ internal static class Program
             var legacy = serializer.Deserialize(reader)!;
             var value = Read(legacy, "AllowedPathPrefixes");
             Check("legacy xml: prefix array not null", value is not null, true);
-            Check("legacy xml: keeps constructor default", ((Array)value!).Length, 1);
-            Check("legacy xml: default value", ((Array)value!).GetValue(0), "/volume2/CloudNAS");
+            Check("legacy xml: empty means unrestricted", ((Array)value!).Length, 0);
+            Check("legacy xml: extensions default empty", ((Array)Read(legacy, "ExtraAllowedExtensions")!).Length, 0);
         }
 
         // 4. A custom two-prefix configuration must survive a save/load cycle.
         var custom = Activator.CreateInstance(configType)!;
-        Set(custom, "AllowedPathPrefixes", new[] { "/volume2/CloudNAS", "/mnt/media" });
+        Set(custom, "AllowedPathPrefixes", new[] { "/mnt/media", "/media/library" });
+        Set(custom, "ExtraAllowedExtensions", new[] { "qsv", ".m2ts" });
         string customXml;
         using (var writer = new StringWriter())
         {
@@ -96,12 +99,49 @@ internal static class Program
             var restored = serializer.Deserialize(reader)!;
             var value = (Array)Read(restored, "AllowedPathPrefixes")!;
             Check("custom: prefix count", value.Length, 2);
-            Check("custom: first prefix", value.GetValue(0), "/volume2/CloudNAS");
-            Check("custom: second prefix", value.GetValue(1), "/mnt/media");
+            Check("custom: first prefix", value.GetValue(0), "/mnt/media");
+            Check("custom: second prefix", value.GetValue(1), "/media/library");
+            var extras = (Array)Read(restored, "ExtraAllowedExtensions")!;
+            Check("custom: extra suffix count", extras.Length, 2);
+            Check("custom: extra suffix value", extras.GetValue(0), "qsv");
         }
 
         Console.WriteLine(_failures == 0 ? "CONFIG: PASS" : $"CONFIG: FAILED ({_failures})");
         return _failures;
+    }
+
+
+    /// <summary>
+    /// Resolves <paramref name="leaf"/> under the repository root, honouring the environment
+    /// override the other harnesses use so the suite runs on any platform without container mounts.
+    /// </summary>
+    private static string ResolveDir(string envVar, string leaf)
+    {
+        var overridden = Environment.GetEnvironmentVariable(envVar);
+        if (!string.IsNullOrWhiteSpace(overridden) && Directory.Exists(overridden))
+        {
+            return Path.GetFullPath(overridden);
+        }
+
+        return Path.GetFullPath(Path.Combine(RepoRoot(), leaf));
+    }
+
+    /// <summary>Walks up from the test binary until it finds the repository root.</summary>
+    private static string RepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null)
+        {
+            if (Directory.Exists(Path.Combine(dir.FullName, "src4")) ||
+                File.Exists(Path.Combine(dir.FullName, "build.ps1")))
+            {
+                return dir.FullName;
+            }
+
+            dir = dir.Parent;
+        }
+
+        return AppContext.BaseDirectory;
     }
 
     private static object? Read(object instance, string property)

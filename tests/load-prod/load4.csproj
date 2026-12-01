@@ -5,6 +5,8 @@
     <Nullable>disable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <NoWarn>CS8600;CS8602;CS8604</NoWarn>
+    <!-- Launch through "dotnet exec load4.dll"; see tests/unit/rt.csproj for why. -->
+    <UseAppHost>false</UseAppHost>
   </PropertyGroup>
   <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
   <ItemGroup>
