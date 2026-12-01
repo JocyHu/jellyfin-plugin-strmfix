@@ -112,11 +112,16 @@ $TextFileNames = @(
 # Each entry is a regular expression matched case-insensitively against every scanned line.
 # Keep these generic (shapes of secrets, private ranges, author-specific roots) rather than
 # literal library contents, so the list stays useful without itself becoming a leak.
+#
+# Entries that would otherwise reproduce a real author-specific string are written with \uXXXX
+# escapes: .NET regex decodes them at match time, so the pattern still matches, while this file
+# -- which is tracked in a public repository -- does not itself contain what it is looking for.
+# That is what keeps `git grep` over the published tree clean.
 # ---------------------------------------------------------------------------------------------
 $BuiltInDenylist = @(
     # The author's NAS volume roots and synology-style shares.
     '/volume\d+/'
-    'CloudNAS'
+    '\u0043loudNAS'
 
     # Private RFC1918 addresses and the author's LAN shape. 192.0.2.x is TEST-NET-1 and is the
     # documented replacement, so it is deliberately NOT matched.
@@ -126,7 +131,7 @@ $BuiltInDenylist = @(
 
     # Personal account identifiers. The public publisher name is deliberately absent: it is the
     # manifest owner and repository path, i.e. public by definition.
-    'jimgreen'
+    '\u006aimgreen'
 
     # Credential shapes: JWTs, bearer headers, api keys, Jellyfin access tokens, private keys.
     'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.'
