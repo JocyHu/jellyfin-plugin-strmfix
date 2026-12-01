@@ -4,6 +4,17 @@
 
 Jellyfin 10.11.7+ / 13.x 出于安全修复 [GHSA-j2hf-x4q5-47j3](https://github.com/jellyfin/jellyfin/security/advisories/GHSA-j2hf-x4q5-47j3) 主动丢弃 `.strm` 中指向本地磁盘的绝对路径（只接受 `http` / `https` / `rtsp` / `rtp`）。本插件用 Lib.Harmony 2.4.3 在运行时给 `ProbeProvider.FetchShortcutInfo`（Prefix）与 `BaseItem.GetVersionInfo`（Postfix）打补丁，把这些路径重新按 `MediaProtocol.File` 暴露成可用媒体源。
 
+## 文档
+
+| 文档 | 讲什么 | 什么时候看 |
+| --- | --- | --- |
+| [部署](docs/deploy.md) | 前置条件、编译、安装、**属主必须是运行 Jellyfin 的用户**、重启验证 | 第一次装，或者升级/重装 |
+| [排障](docs/troubleshooting.md) | 症状 → 排查 → 处置。覆盖 `DEGRADED`、上游警告仍在、`meta.json` 权限导致启动失败、`0Harmony` 未加载、旧版本号、配置不生效、`Container=strm` | 装了但"没效果"，或者站点起不来 |
+| [验证](docs/verification.md) | 日志三行、`/Plugins`、配置页、`PlaybackInfo` 断言字段、Range 应得 206 | 装完想知道到底生效没有 |
+| [回滚](docs/rollback.md) | 回滚到原生、降级到旧版本、完全卸载与清理配置 | 要退回去，或者不再用了 |
+
+先看这一页的 **如何确认生效** 一节，三分钟能判断个大概；要逐项验证再进 [docs/verification.md](docs/verification.md)。
+
 ## 通过插件存储库安装
 
 控制台 → **插件** → **存储库**，新增一个存储库，URL 填：
