@@ -1,0 +1,20 @@
+[
+  {
+    "guid": "9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6",
+    "name": "StrmLocalPathFix",
+    "description": "Restores local absolute path support for .strm files on Jellyfin 13 (GHSA-j2hf-x4q5-47j3 hardening removed it).",
+    "overview": "Jellyfin 13 only accepts http/https/rtsp/rtp URIs in .strm files, so .strm entries that point at a local absolute path are silently ignored. This plugin patches ProbeProvider.FetchShortcutInfo and BaseItem.GetVersionInfo at runtime with Harmony, so those entries are exposed as File protocol media sources again without modifying any .strm file. Paths are restricted to AllowedPathPrefixes (default /volume2/CloudNAS); quotes, shell metacharacters, control characters and every URI scheme other than the four remote schemes Jellyfin itself supports are rejected. Both patches install atomically and roll back with a single STRMFIX DEGRADED log line if either fails. Requires Jellyfin 13.x.",
+    "owner": "JocyHu",
+    "category": "General",
+    "versions": [
+      {
+        "version": "1.2.0.0",
+        "changelog": "Restore local-path .strm playback on Jellyfin 13 without rewriting .strm contents. Harmony runtime patch of ProbeProvider.FetchShortcutInfo and BaseItem.GetVersionInfo. Path allowlist plus URI-scheme and shell-metacharacter rejection (ffmpeg argument-injection hardening). Native http/https/rtsp/rtp .strm handling is passed through to unpatched upstream code. Atomic patch install with fail-fast rollback.",
+        "targetAbi": "13.0.0",
+        "sourceUrl": "https://github.com/JocyHu/jellyfin-plugin-strmfix/releases/download/v1.2.0.0/StrmLocalPathFix_1.2.0.0.zip",
+        "checksum": "40A54C483FFABEBB8569DC65070301F8",
+        "timestamp": "2026-12-01T13:07:29Z"
+      }
+    ]
+  }
+]
