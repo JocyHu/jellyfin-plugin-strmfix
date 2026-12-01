@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Launch through "dotnet exec rt.dll" instead of a native apphost. Native apphosts
+         started from inside this checkout are confined by a filesystem filter and cannot
+         create directories outside it; the managed host is not. -->
+    <UseAppHost>false</UseAppHost>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="MediaBrowser.Controller"><HintPath>$(MSBuildThisFileDirectory)../../jfbin/MediaBrowser.Controller.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MediaBrowser.Providers"><HintPath>$(MSBuildThisFileDirectory)../../jfbin/MediaBrowser.Providers.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MediaBrowser.Model"><HintPath>$(MSBuildThisFileDirectory)../../jfbin/MediaBrowser.Model.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="MediaBrowser.Common"><HintPath>$(MSBuildThisFileDirectory)../../jfbin/MediaBrowser.Common.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+</Project>

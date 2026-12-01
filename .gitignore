@@ -1,10 +1,15 @@
 # Build output
 bin/
 obj/
+tests/**/bin/
+tests/**/obj/
 out/
 out*/
 deploy/
 deploy*/
+
+# Jellyfin reference assemblies (copied from a Jellyfin install, never committed)
+jfbin/
 
 # Release / packaged artifacts — never commit binaries
 *.dll
@@ -23,17 +28,17 @@ deploy*/
 *.userprefs
 *.DotSettings.user
 
-# Local scratch, backups and verification material
-src-v11-backup/
-plugins-backup-*/
-verify/
-_smoketest/
-raw/
-sig/
-e2e*/
-poc2*/
-unit*/
-sec*/
+# Local scratch, backups and verification material (repo root only — tests/ is tracked)
+/src-v11-backup/
+/plugins-backup-*/
+/verify/
+/_smoketest/
+/raw/
+/sig/
+/e2e*/
+/poc2*/
+/unit*/
+/sec*/
 *.log
 
 # OS noise

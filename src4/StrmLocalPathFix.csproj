@@ -17,6 +17,10 @@
     <DebugType>portable</DebugType>
     <Deterministic>true</Deterministic>
     <EnableDefaultNoneItems>false</EnableDefaultNoneItems>
+    <!-- Directory holding the Jellyfin 13 reference assemblies, resolved relative to this file so the
+         same project builds on Windows and on Linux. MSBuildThisFileDirectory ends in a separator,
+         so one ".." step reaches the repository root. -->
+    <JfBinDir>$(MSBuildThisFileDirectory)../jfbin/</JfBinDir>
   </PropertyGroup>
 
   <ItemGroup>
@@ -29,23 +33,23 @@
     <!-- Jellyfin assemblies are compile-time references only. Private=false is mandatory: shipping copies
          would make PluginLoadContext resolve a second copy and break type identity with the server. -->
     <Reference Include="MediaBrowser.Controller">
-      <HintPath>/jfbin/MediaBrowser.Controller.dll</HintPath>
+      <HintPath>$(JfBinDir)MediaBrowser.Controller.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="MediaBrowser.Providers">
-      <HintPath>/jfbin/MediaBrowser.Providers.dll</HintPath>
+      <HintPath>$(JfBinDir)MediaBrowser.Providers.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="MediaBrowser.Model">
-      <HintPath>/jfbin/MediaBrowser.Model.dll</HintPath>
+      <HintPath>$(JfBinDir)MediaBrowser.Model.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="Emby.Server.Implementations">
-      <HintPath>/jfbin/Emby.Server.Implementations.dll</HintPath>
+      <HintPath>$(JfBinDir)Emby.Server.Implementations.dll</HintPath>
       <Private>false</Private>
     </Reference>
     <Reference Include="MediaBrowser.Common">
-      <HintPath>/jfbin/MediaBrowser.Common.dll</HintPath>
+      <HintPath>$(JfBinDir)MediaBrowser.Common.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
