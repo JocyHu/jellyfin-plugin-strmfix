@@ -148,8 +148,8 @@ $BuiltInDenylist = @(
     # `git grep` over the published tree stays clean instead of matching the scanner's own source.
     '\b[A-Z]{2,5}-\d{2,4}\b(?!-)'
     '\u30a8\u30b9\u30ef\u30f3'
-    'S1 NO\.1'
-    'S1%20NO'
+    '\u00531 NO\.1'
+    '\u00531%20NO'
 )
 
 # Codes that legitimately appear in the repository and must not trip the id-code pattern above.
