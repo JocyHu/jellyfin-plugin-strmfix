@@ -194,6 +194,20 @@ internal static class Program
             Check($"denied {label}: reason == 'unsupported URI scheme'", (string?)a[2], "unsupported URI scheme");
         }
 
+        // A remote-lane rejection: the value is a well-formed URL for one of the four schemes, but
+        // it carries a character the ffprobe quoting cannot contain. Asserting the reason keeps the
+        // two lanes distinguishable - a "not an absolute local path" here would mean the character
+        // gate silently stopped running first.
+        void RemoteDeny(string label, string input, string expectReasonPart)
+        {
+            Check($"remote-deny {label}: Classify == Deny", VerdictOf(input), "Deny");
+            var a = new object?[] { input, null, null };
+            classify.Invoke(null, a);
+            var reason = a[2] as string ?? "";
+            Check($"remote-deny {label}: reason contains '{expectReasonPart}'",
+                reason.Contains(expectReasonPart, StringComparison.Ordinal), true);
+        }
+
         // v1.2: the four schemes stock Jellyfin accepts must take the remote fast lane.
         Remote("http", "http://127.0.0.1:18096/Example%20Studio/EXAMPLE-001/EXAMPLE-001.mp4");
         Remote("https", "https://example.com/a.mp4");
@@ -208,11 +222,40 @@ internal static class Program
         DenyScheme("udp", "udp://x/a.mp4");
         DenyScheme("rtmp", "rtmp://x/a.mp4");
 
-        // v1.2: a dangerous character after a valid scheme must still lose to the character rules.
+        // v1.3: a dangerous character after a valid scheme must still lose to the character rules.
         Check("remote lane cannot smuggle quotes: Classify == Deny",
             VerdictOf("http://127.0.0.1:18096/a.mp4\" -o \"/tmp/injtest3/out.txt"), "Deny");
-        Check("remote lane cannot smuggle semicolons: Classify == Deny",
-            VerdictOf("http://127.0.0.1:18096/a.mp4;id"), "Deny");
+
+        // The semicolon is inert inside the ffmpeg quote, so the remote lane keeps it. This used to
+        // assert Deny when the two lanes shared one character list; the list was split in v1.3 and
+        // the narrow (remote) one deliberately allows the shell metacharacters, because refusing
+        // them only rejects URLs native Jellyfin plays fine. The value still never becomes a local
+        // path: Classify returns Remote, which means "hand the item back to the stock
+        // implementation", and stock Jellyfin re-validates it with Uri.TryCreate + scheme check.
+        Check("remote lane keeps semicolons (inert inside the ffmpeg quote): Classify == Remote",
+            VerdictOf("http://127.0.0.1:18096/a.mp4;id"), "Remote");
+
+        // ---- v1.3 remote lane: what it must still ACCEPT ----
+        // These are the URLs the narrow rule set exists for. Each one is a real-world shape that the
+        // old shared (strict) character list refused, which made the plugin reject .strm files that
+        // native Jellyfin plays. `&`, `'`, `|` and `;` are inert between the quotes that
+        // EncodingUtils.GetFileInputArgument adds.
+        Remote("signed S3 query string", "https://cdn.example.com/a.m3u8?X-Amz-Signature=abc&X-Amz-Credential=def");
+        Remote("RTSP credentials in query", "rtsp://cam.local/stream?user=admin&pass=pw");
+        Remote("apostrophe in the path", "http://h/a.mp4?x=it's");
+        Remote("pipe in the query", "http://h/a.mp4|b");
+        Remote("semicolon in the query", "http://h/a.mp4;id");
+
+        // ---- v1.3 remote lane: what it must still DENY ----
+        // Only the characters that actually escape the quoting are refused here: `"` closes it, a
+        // backtick or `$` starts a command substitution on any shell that later sees the argument,
+        // and a control character terminates the argument string itself.
+        RemoteDeny("embedded double quote", "http://host/a\" -o \"/tmp/x", "forbidden character");
+        RemoteDeny("backtick", "http://h/a`b.mp4", "forbidden character");
+        RemoteDeny("dollar", "http://h/a$b.mp4", "forbidden character");
+        RemoteDeny("newline", "http://h/a\nb.mp4", "control character");
+        RemoteDeny("carriage return", "http://h/a\rb.mp4", "control character");
+        RemoteDeny("NUL", "http://h/a\0b.mp4", "control character");
 
         var effectivePrefixes = policy.GetMethod("EffectivePrefixes", BindingFlags.Public | BindingFlags.Static)!;
         var configPrefixes = _configType.GetProperty("AllowedPathPrefixes")!;
@@ -278,6 +321,18 @@ internal static class Program
         Policy("NUL", ExampleRoot + "/a\0b.mp4", false, "control character");
         Policy("relative", "media/x.mp4", false, "not an absolute local path");
         Policy("relative bare filename", "x.mp4", false, "not an absolute local path");
+
+        // ---- 1d. Symbolic links (B1) ----
+        // Path.GetFullPath is string arithmetic and never touches the filesystem, while
+        // Path.GetExtension reads the *link name*. So before B1 was fixed, a link called evil.mp4
+        // pointing at any file on the box satisfied every gate and was published as a local media
+        // source: the extension whitelist was being applied to a name that says nothing about the
+        // target. Classify now canonicalises the path (following links component by component) and
+        // re-applies the character, extension and range gates to the REAL target.
+        //
+        // Each scenario below asserts both halves of that: what the old gates saw (so the case is
+        // genuinely a regression and not a trivially-denied input), and what Classify answers now.
+        RunSymbolicLinkRegression(classify, tryResolve);
 
         // ---- 2. Optional narrowing: AllowedPathPrefixes restores the v1.2 range behaviour ----
         // This block carries the semantics of the three original private-path cases:
@@ -569,6 +624,266 @@ internal static class Program
         }
 
         Check("/tmp/injtest2/out.txt was not created", File.Exists("/tmp/injtest2/out.txt"), false);
+    }
+
+    /// <summary>
+    /// B1 regression: a symbolic link whose <i>name</i> satisfies the extension whitelist but whose
+    /// <i>target</i> is not a media file must be denied.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The suite cannot assume it may create symbolic links: on Windows that needs
+    /// <c>SeCreateSymbolicLinkPrivilege</c> (administrator, or Developer Mode). When the OS refuses,
+    /// the scenario is reported as an explicit <c>SKIP</c> line with the reason - it must never be
+    /// counted as a pass, because that would turn "we could not check" into "we checked and it is
+    /// fine".
+    /// </para>
+    /// <para>
+    /// The assertions are shaped so they would fail on the pre-B1 code and pass on the current one.
+    /// Before B1, <c>Classify</c> stopped at <see cref="Path.GetExtension(string)"/> of the link name,
+    /// so <c>evil.mp4 -&gt; secret.txt</c> answered <c>LocalFile</c>. The "old gates saw" assertion
+    /// below pins that down explicitly: the resolved target must still be rejected by the extension
+    /// gate on its own, i.e. the deny comes from looking at the target, not from the input being
+    /// invalid for some unrelated reason.
+    /// </para>
+    /// </remarks>
+    private static void RunSymbolicLinkRegression(MethodInfo classify, MethodInfo tryResolve)
+    {
+        // Everything lives under one scratch directory so cleanup is a single recursive delete.
+        var root = Path.Combine(SelfTestDir, "symlinks");
+        var mediaDir = Path.Combine(root, "media");
+        var outsideDir = Path.Combine(root, "outside");
+
+        try
+        {
+            Directory.CreateDirectory(mediaDir);
+            Directory.CreateDirectory(outsideDir);
+        }
+        catch (Exception ex)
+        {
+            Skip("symbolic-link regression", "scratch directory could not be created: " + ex.Message);
+            return;
+        }
+
+        // The non-media target. A .txt file is the realistic shape (a key, a config, /etc/shadow on
+        // Unix); the point is that it is NOT in the media whitelist.
+        var secret = Path.Combine(outsideDir, "secret.txt");
+        var realMedia = Path.Combine(outsideDir, "real.mp4");
+        File.WriteAllText(secret, "not a media file\n");
+        File.WriteAllBytes(realMedia, new byte[512]);
+
+        var evilLink = Path.Combine(mediaDir, "evil.mp4");        // link name passes, target does not
+        var honestLink = Path.Combine(mediaDir, "honest.mp4");    // link name and target both media
+        var danglingLink = Path.Combine(mediaDir, "dangling.mp4"); // target does not exist
+        var linkDir = Path.Combine(root, "linkdir");              // directory link used as a path component
+        var viaDirLink = Path.Combine(linkDir, "real.mp4");       // media reached *through* a dir link
+
+        var created = new List<string>();
+        var setupFailure = string.Empty;
+        foreach (var (link, target, _) in new[]
+                 {
+                     (evilLink, secret, "file link to a non-media file"),
+                     (honestLink, realMedia, "file link to a media file"),
+                     (danglingLink, Path.Combine(outsideDir, "does-not-exist.mp4"), "dangling file link"),
+                     (linkDir, outsideDir, "directory link"),
+                 })
+        {
+            if (!TryCreateSymbolicLink(link, target, out var reason))
+            {
+                // One refusal is enough to make the whole scenario unrunnable: report it once, with
+                // the OS reason, instead of silently skipping individual assertions.
+                setupFailure = reason;
+                break;
+            }
+
+            created.Add(link);
+        }
+
+        try
+        {
+            if (setupFailure.Length > 0)
+            {
+                Skip("symbolic-link regression", setupFailure);
+                return;
+            }
+
+            // --- The vulnerability this test exists for ---
+            // Old gates: the link name ends in .mp4, so the extension whitelist was satisfied and the
+            // path was published as a local media source. Prove the target really is non-media so the
+            // deny below can only come from resolving the link.
+            Check("symlink: target itself is non-media (so a name-only gate would pass)",
+                Path.GetExtension(secret).ToLowerInvariant(), ".txt");
+
+            Check("symlink: evil.mp4 -> secret.txt is denied", VerdictOf(classify, evilLink), "Deny");
+            var evilReason = ReasonOf(classify, evilLink);
+            Check("symlink: deny reason names the link", evilReason.Contains("symbolic link", StringComparison.Ordinal), true);
+            Check("symlink: deny reason names the non-media target",
+                evilReason.Contains("non-media extension", StringComparison.Ordinal), true);
+            Check("symlink: evil.mp4 -> secret.txt is not a local file",
+                (bool)tryResolve.Invoke(null, new object?[] { evilLink, null, null })!, false);
+
+            // The link name must not leak out as an accepted path either.
+            var evilArgs = new object?[] { evilLink, null, null };
+            classify.Invoke(null, evilArgs);
+            Check("symlink: no resolved path published on deny", (string?)evilArgs[1], "");
+
+            // --- Soft-linked libraries must keep working ---
+            // Following the link and re-checking the target (rather than refusing links outright) is
+            // what lets a media file behind a link through.
+            Check("symlink: honest.mp4 -> real.mp4 is accepted", VerdictOf(classify, honestLink), "LocalFile");
+            var honestArgs = new object?[] { honestLink, null, null };
+            classify.Invoke(null, honestArgs);
+            Check("symlink: accepted path is the resolved target, not the link",
+                (string?)honestArgs[1], Path.GetFullPath(realMedia));
+
+            // A link on a *directory* in the middle of the path redirects the leaf just as
+            // effectively, so it has to be resolved as well.
+            Check("symlink: media reached through a directory link is accepted",
+                VerdictOf(classify, viaDirLink), "LocalFile");
+
+            // --- A link whose target cannot be resolved is a deny, not a pass ---
+            // The value's meaning would otherwise be settled later, outside this gate.
+            Check("symlink: dangling link is denied", VerdictOf(classify, danglingLink), "Deny");
+            Check("symlink: dangling link reason names the link",
+                ReasonOf(classify, danglingLink).Contains("symbolic link", StringComparison.Ordinal), true);
+
+            // --- Range gate runs against the target ---
+            // A link that sits inside the allowed tree but points outside it is the escape the range
+            // gate exists to stop, so the comparison uses the resolved path.
+            WithConfigStatic(new[] { mediaDir }, () =>
+            {
+                Check("symlink: honest link inside range accepted (target outside is a deliberate tightening)",
+                    VerdictOf(classify, honestLink), "Deny");
+                Check("symlink: range deny reason names the link",
+                    ReasonOf(classify, honestLink).Contains("symbolic link", StringComparison.Ordinal), true);
+            });
+        }
+        finally
+        {
+            foreach (var link in created)
+            {
+                try
+                {
+                    // Remove the link itself; Directory.Delete on a symlink to a directory must not
+                    // recurse into the target.
+                    if (Directory.Exists(link) && new DirectoryInfo(link).LinkTarget is not null)
+                    {
+                        Directory.Delete(link, recursive: false);
+                    }
+                    else if (File.Exists(link) || new FileInfo(link).LinkTarget is not null)
+                    {
+                        File.Delete(link);
+                    }
+                }
+#pragma warning disable CA1031 // Cleanup must never mask a test result.
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Creates a symbolic link, reporting the OS refusal instead of throwing.
+    /// </summary>
+    /// <remarks>
+    /// Windows needs <c>SeCreateSymbolicLinkPrivilege</c>: an elevated process, or Developer Mode
+    /// enabled. The caller turns a <see langword="false"/> into a printed SKIP with this reason, so
+    /// the run never looks like it verified the link gate when it did not.
+    /// </remarks>
+    private static bool TryCreateSymbolicLink(string linkPath, string targetPath, out string reason)
+    {
+        reason = string.Empty;
+
+        try
+        {
+            // Directory.CreateSymbolicLink / File.CreateSymbolicLink pick the right kind, so a
+            // directory target does not need a separate branch here.
+            if (Directory.Exists(targetPath))
+            {
+                Directory.CreateSymbolicLink(linkPath, targetPath);
+            }
+            else
+            {
+                File.CreateSymbolicLink(linkPath, targetPath);
+            }
+
+            return true;
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            reason = "SeCreateSymbolicLinkPrivilege unavailable (run elevated or enable Windows " +
+                     "Developer Mode): " + ex.Message;
+        }
+        catch (IOException ex)
+        {
+            reason = "the filesystem refused the link (does it support reparse points?): " + ex.Message;
+        }
+        catch (PlatformNotSupportedException ex)
+        {
+            reason = "symbolic links are not supported on this platform: " + ex.Message;
+        }
+#pragma warning disable CA1031 // Any other refusal is still a skip with a reason, never a pass.
+        catch (Exception ex)
+#pragma warning restore CA1031
+        {
+            reason = ex.GetType().Name + ": " + ex.Message;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Prints a SKIP line for a scenario the OS would not let the suite set up.
+    /// </summary>
+    /// <remarks>
+    /// Deliberately <b>not</b> counted in <c>_failures</c> and deliberately loud: the exit code stays
+    /// 0 for the rest of the suite, but the line is impossible to mistake for a pass. A silent skip
+    /// would let a broken link gate ship.
+    /// </remarks>
+    private static void Skip(string scenario, string reason)
+    {
+        Console.WriteLine($"SKIP  {scenario}: {reason}");
+    }
+
+    /// <summary>Classifies a value and returns the verdict name.</summary>
+    private static string VerdictOf(MethodInfo classify, string input)
+        => classify.Invoke(null, new object?[] { input, null, null })!.ToString()!;
+
+    /// <summary>Classifies a value and returns the rejection reason.</summary>
+    private static string ReasonOf(MethodInfo classify, string input)
+    {
+        var args = new object?[] { input, null, null };
+        classify.Invoke(null, args);
+        return args[2] as string ?? string.Empty;
+    }
+
+    /// <summary>
+    /// Applies <c>AllowedPathPrefixes</c> for the duration of <paramref name="body"/>.
+    /// </summary>
+    /// <remarks>
+    /// The instance-based <c>WithConfig</c> lives inside <c>RunAfter</c> because it closes over the
+    /// reflection handles resolved there; the link regression needs the same thing but runs from a
+    /// separate method, so it gets a static helper over the same fields.
+    /// </remarks>
+    private static void WithConfigStatic(string[]? prefixes, Action body)
+    {
+        var configPrefixes = _configType.GetProperty("AllowedPathPrefixes")!;
+        var configExtra = _configType.GetProperty("ExtraAllowedExtensions")!;
+        var savedPrefixes = (string[])configPrefixes.GetValue(_config)!;
+        var savedExtra = (string[])configExtra.GetValue(_config)!;
+        try
+        {
+            configPrefixes.SetValue(_config, prefixes ?? Array.Empty<string>());
+            configExtra.SetValue(_config, Array.Empty<string>());
+            body();
+        }
+        finally
+        {
+            configPrefixes.SetValue(_config, savedPrefixes);
+            configExtra.SetValue(_config, savedExtra);
+        }
     }
 
     private static Video NewVideo(string strmPath)

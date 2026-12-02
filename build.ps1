@@ -14,12 +14,19 @@
 .EXAMPLE
     .\build.ps1
     .\build.ps1 -Configuration Debug -Out out-debug
+    .\build.ps1 -EmitDebugSymbols        # keep the .pdb (local debugging only; never deploy it)
 #>
 [CmdletBinding()]
 param(
     [string]$Src = 'src4',
     [string]$Out = 'out',
-    [string]$Configuration = 'Release'
+    [string]$Configuration = 'Release',
+
+    # Emit a portable .pdb next to the plugin. Off by default: the plugin is loaded into Jellyfin's
+    # collectible PluginLoadContext, where a .pdb next to the assembly breaks 0Harmony resolution
+    # (see README "手动安装"), so the file has no deployment path. It is also the only artifact that
+    # still carries the absolute build-machine path once PathMap has been applied.
+    [switch]$EmitDebugSymbols
 )
 
 $ErrorActionPreference = 'Stop'
@@ -97,9 +104,48 @@ Write-Host "out      : $outPath" -ForegroundColor DarkGray
 Write-Host "config   : $Configuration" -ForegroundColor DarkGray
 $jfbinDlls = @(Get-ChildItem -LiteralPath $JfBin -Filter '*.dll' -File -ErrorAction SilentlyContinue).Count
 Write-Host "jfbin    : $JfBin ($jfbinDlls DLLs; $($RequiredJfAssemblies.Count) required for the build)" -ForegroundColor DarkGray
+
+# ---------------------------------------------------------------- determinism / privacy
+# The published DLL must not carry the build machine's directory layout. Two separate sources used
+# to leak it:
+#   1. the CodeView debug directory (a full path to the .pdb under obj\Release\...), which is why
+#      DebugType=none is the default here, and
+#   2. the assembly's own PDB/source references, which PathMap rewrites to a stable virtual root.
+# Both are pinned below so a rebuild on another machine (or in CI) produces the same bytes.
+$gitHead = $null
+$gitCmd = Get-Command git -ErrorAction SilentlyContinue
+if ($gitCmd) {
+    try {
+        $gitHead = (& $gitCmd.Source -C $RepoRoot rev-parse HEAD 2>$null)
+        if ($LASTEXITCODE -ne 0) { $gitHead = $null }
+    } catch {
+        $gitHead = $null
+    }
+}
+if ($gitHead) { $gitHead = $gitHead.Trim() }
+
+# SourceRevisionId pins InformationalVersion to "<Version>+<commit>" from the commit itself instead
+# of whatever stale value happens to sit in obj\...\AssemblyInfo.cs from a previous build.
+$buildProps = @(
+    '-p:CopyLocalLockFileAssemblies=true'
+    "-p:PathMap=$RepoRoot=/src"
+    '-p:ContinuousIntegrationBuild=true'
+)
+if ($gitHead) {
+    $buildProps += "-p:SourceRevisionId=$gitHead"
+    Write-Host "revision : $gitHead" -ForegroundColor DarkGray
+} else {
+    Write-Host "revision : <unknown> (git not available; InformationalVersion will not name a commit)" -ForegroundColor Yellow
+}
+if ($EmitDebugSymbols) {
+    Write-Host "symbols  : portable .pdb (local debugging only - do not deploy)" -ForegroundColor Yellow
+} else {
+    $buildProps += @('-p:DebugType=none', '-p:DebugSymbols=false')
+    Write-Host "symbols  : none (no CodeView path, no .pdb in the output)" -ForegroundColor DarkGray
+}
 Write-Host ''
 
-& $Dotnet build $project --configuration $Configuration -o $outPath -p:CopyLocalLockFileAssemblies=true
+& $Dotnet build $project --configuration $Configuration -o $outPath @buildProps
 if ($LASTEXITCODE -ne 0) { throw "dotnet build failed with exit code $LASTEXITCODE" }
 
 # ---------------------------------------------------------------- artifact listing

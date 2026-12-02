@@ -84,6 +84,14 @@
                                 按目录边界匹配，<code>/mnt/media</code> 不会匹配 <code>/mnt/mediaevil</code>；
                                 先做路径规范化再比对，因此 <code>..</code> 无法绕过。
                             </div>
+                            <!-- Live findings for the textarea above. Written with textContent only
+                                 (see renderPrefixHints): the operator's own input is echoed back, so
+                                 innerHTML would turn a crafted prefix into markup. -->
+                            <div id="prefixHints"
+                                 class="fieldDescription"
+                                 role="status"
+                                 aria-live="polite"
+                                 style="margin-top:4px;"></div>
                         </div>
 
                         <div class="inputContainer">
@@ -170,6 +178,193 @@
                     }
                 }
 
+                // ---------------------------------------------------------------- prefix hints
+                //
+                // Advisory only, and deliberately NOT a save-time gate: every case below is one the
+                // server already handles deterministically (see PathPolicy.EffectivePrefixes and
+                // PathPolicy.IsRootPrefix). Blocking the save would either duplicate that logic in
+                // JavaScript - where it would silently drift - or reject configurations the server
+                // accepts. The goal is to make the consequence visible before it is saved, so a
+                // mistyped entry is not discovered later through a "why is nothing matching" bug.
+                //
+                // Two entry classes are worth surfacing:
+                //   1. a filesystem root ("/", "//", "\", "C:\", "C:\\") - legitimate, and it means
+                //      "the whole disk", which is almost never what someone meant to type in a field
+                //      called "allowed directories";
+                //   2. an entry that cannot name a directory as written - blank, or relative
+                //      ("mnt/ssd"), which the server resolves against the *server process* working
+                //      directory rather than the library root, so it rarely matches anything.
+                //
+                // Root detection mirrors PathPolicy.IsRootPrefix: any run of separators, or a drive
+                // root. Both Unix and Windows spellings are reported because the page cannot know
+                // which server OS it is running against, and a hint that is merely irrelevant on the
+                // other platform is harmless.
+
+                function isSeparator(ch) {
+                    return ch === '/' || ch === '\\';
+                }
+
+                function isRootPrefix(value) {
+                    var i;
+
+                    if (!value) {
+                        return false;
+                    }
+
+                    var allSeparators = true;
+                    for (i = 0; i < value.length; i++) {
+                        if (!isSeparator(value.charAt(i))) {
+                            allSeparators = false;
+                            break;
+                        }
+                    }
+
+                    if (allSeparators) {
+                        return true;
+                    }
+
+                    // Drive root: letter + ':' + only separators (or nothing) after it.
+                    if (value.length >= 2 &&
+                        /[A-Za-z]/.test(value.charAt(0)) &&
+                        value.charAt(1) === ':') {
+                        var rest = value.substring(2);
+                        var restIsSeparators = true;
+                        for (i = 0; i < rest.length; i++) {
+                            if (!isSeparator(rest.charAt(i))) {
+                                restIsSeparators = false;
+                                break;
+                            }
+                        }
+
+                        if (restIsSeparators) {
+                            return true;
+                        }
+                    }
+
+                    return false;
+                }
+
+                // True when the entry is rooted as written, i.e. the server will not resolve it
+                // against its own working directory.
+                function isRootedPrefix(value) {
+                    if (!value) {
+                        return false;
+                    }
+
+                    if (isSeparator(value.charAt(0))) {
+                        return true;
+                    }
+
+                    return value.length >= 2 && /[A-Za-z]/.test(value.charAt(0)) && value.charAt(1) === ':';
+                }
+
+                // Classifies one raw textarea line. 'blank' and 'relative' are the two shapes the
+                // server cannot honor as a directory; 'root' is honored but means the whole disk.
+                function classifyPrefix(raw) {
+                    var value = (raw || '').trim();
+
+                    if (value.length === 0) {
+                        return { kind: 'blank', value: value };
+                    }
+
+                    if (isRootPrefix(value)) {
+                        return { kind: 'root', value: value };
+                    }
+
+                    if (!isRootedPrefix(value)) {
+                        return { kind: 'relative', value: value };
+                    }
+
+                    return { kind: 'ok', value: value };
+                }
+
+                // Appends one hint line. The operator's own text is echoed back through textContent,
+                // so a prefix containing markup cannot become markup here.
+                function appendHint(container, kind, label, detail) {
+                    var row = document.createElement('div');
+                    row.style.marginTop = '2px';
+
+                    var tag = document.createElement('span');
+                    tag.textContent = label;
+                    tag.style.fontWeight = '600';
+                    tag.style.marginRight = '6px';
+
+                    if (kind === 'root') {
+                        tag.style.color = '#ef6c00';
+                    } else if (kind === 'blank' || kind === 'relative') {
+                        tag.style.color = '#c62828';
+                    }
+
+                    var body = document.createElement('span');
+                    body.textContent = detail;
+
+                    row.appendChild(tag);
+                    row.appendChild(body);
+                    container.appendChild(row);
+                }
+
+                function renderPrefixHints(rawText) {
+                    var container = document.querySelector('#prefixHints');
+                    if (!container) {
+                        return;
+                    }
+
+                    // Rebuilt from scratch on every keystroke, so nothing from a previous render can
+                    // survive. textContent on the container drops all children in one assignment.
+                    container.textContent = '';
+
+                    var lines = (rawText || '').split('\n');
+                    var roots = [];
+                    var blanks = 0;
+                    var relatives = [];
+                    var i;
+
+                    for (i = 0; i < lines.length; i++) {
+                        var finding = classifyPrefix(lines[i]);
+
+                        if (finding.kind === 'root') {
+                            roots.push(finding.value);
+                        } else if (finding.kind === 'blank') {
+                            blanks++;
+                        } else if (finding.kind === 'relative') {
+                            relatives.push(finding.value);
+                        }
+                    }
+
+                    if (roots.length === 0 && blanks === 0 && relatives.length === 0) {
+                        return;
+                    }
+
+                    if (roots.length > 0) {
+                        appendHint(
+                            container,
+                            'root',
+                            '全盘根',
+                            '以下条目表示整个文件系统，等同于不限制目录（仍受扩展名白名单与字符检查约束）：' +
+                            roots.join('、') +
+                            '。如果只想放开某个目录，请写成该目录的完整路径，例如 /mnt/media 或 D:\\media。');
+                    }
+
+                    if (relatives.length > 0) {
+                        appendHint(
+                            container,
+                            'relative',
+                            '相对路径',
+                            '以下条目不是绝对路径：' + relatives.join('、') +
+                            '。服务端会按 Jellyfin 进程的工作目录来解析它，通常不会指向你期望的目录；' +
+                            '请补全为绝对路径。');
+                    }
+
+                    if (blanks > 0) {
+                        appendHint(
+                            container,
+                            'blank',
+                            '空行',
+                            '有 ' + blanks + ' 行是空白，保存时会被忽略（服务端会记一条警告）。' +
+                            '若所有条目都是空白，则等同于留空，即允许任意本地路径。');
+                    }
+                }
+
                 function renderConfig(config) {
                     config = config || {};
 
@@ -188,6 +383,7 @@
 
                     if (prefixes) {
                         prefixes.value = arrayToText(config.AllowedPathPrefixes);
+                        renderPrefixHints(prefixes.value);
                     }
 
                     if (extensions) {
@@ -219,6 +415,15 @@
 
                     page.classList.add('is-submitting');
                     Dashboard.showLoadingMsg();
+
+                    // Advisory pre-save check: refresh the findings so the operator sees them at the
+                    // moment of saving, even if the field was populated by a paste or an autofill
+                    // that never fired 'input'. Deliberately not a gate - the server is the
+                    // authority on what a prefix means, and blocking here would fork that logic.
+                    var prefixField = document.querySelector('#allowedPathPrefixes');
+                    if (prefixField) {
+                        renderPrefixHints(prefixField.value);
+                    }
 
                     // Read-modify-write: keep the server-side fields this page does not edit.
                     ApiClient.getPluginConfiguration(pluginId).then(function (config) {
@@ -256,6 +461,15 @@
                 var form = getForm();
                 if (form) {
                     form.addEventListener('submit', onSubmit);
+                }
+
+                // Advisory hints update as the operator types, so a root or a relative entry is
+                // visible before the save button is pressed rather than after the fact.
+                var prefixInput = document.querySelector('#allowedPathPrefixes');
+                if (prefixInput) {
+                    prefixInput.addEventListener('input', function () {
+                        renderPrefixHints(prefixInput.value);
+                    });
                 }
             })();
         </script>

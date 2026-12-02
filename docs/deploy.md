@@ -56,6 +56,8 @@ meta.json
 
 解压后**只把这 3 个**放进插件目录，然后跳到 §4 设属主、§5 重启。
 
+> 发布包里**不含** `.pdb`。`build.ps1` 默认以 `DebugType=none` 构建，既避免把构建机路径写进 CodeView 目录，也避免调试符号被误拷进插件目录。本地需要调试时才用 `.\build.ps1 -EmitDebugSymbols`，那个 `.pdb` 只留本机，**永远不要部署**。
+
 > 不要顺手把 `StrmLocalPathFix.deps.json`、`.pdb`、`.xml` 也拷进去。`deps.json` 会让插件主机把 `0Harmony.dll` 解析进插件的 **collectible** 加载上下文，Harmony 在其中无法工作，补丁**静默失效**——插件显示 `Active`、日志没有明显报错，但 `.strm` 依旧解析不出来。详见 [troubleshooting.md §6](troubleshooting.md#6-0harmony-未加载collectible-加载上下文)。
 
 ---

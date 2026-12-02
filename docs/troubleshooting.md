@@ -161,15 +161,16 @@ Prefix 在拒绝时会打自己的 Warning，就在上游那行之前/附近：
 | 原因 | 含义 | 处置 |
 | --- | --- | --- |
 | `empty value` | 首行空 | 修 `.strm` |
-| `forbidden character '"'`（或其它 8 个字符） | 含 `"` `'` `` ` `` `$` `&` `\|` `;` `<` `>` 之一 | 去掉这些字符——它们会被拼进 ffprobe 命令行 |
+| `forbidden character '"'`（或其它 8 个字符） | 本地道：含 `"` `'` `` ` `` `$` `&` `\|` `;` `<` `>` 之一；远程道只查 `"` `` ` `` `$` | 去掉这些字符——本地路径会被拼进 ffprobe 命令行。两条道的字符集不同，见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表) |
 | `control character U+000A`（十六进制码位） | 含控制字符 | 修 `.strm`（去掉不可见字符，注意 CRLF 之外的残留） |
 | `unsupported URI scheme` | `file://` / `ftp://` / `udp://` / `rtmp://` / `smb://` 等 | 只支持本地绝对路径与 `http` / `https` / `rtsp` / `rtp` |
 | `not an absolute local path` | 相对路径 | 写成绝对路径 |
 | `not normalizable` | `Path.GetFullPath` 失败 | 检查路径本身 |
 | `normalized value contains a forbidden character` | 规范化之后才出现的禁字符 | 检查 `..` 展开后的结果 |
 | `outside AllowedPathPrefixes` | 目标不在配置的目录树内 | 见 [§8](#8-配置不生效) |
+| `symbolic link: …` | 本地目标是符号链接，且解析后的真实目标没通过复查（`non-media extension` / `target outside AllowedPathPrefixes` / `target contains a forbidden character` / `unresolvable symbolic link` / `too many levels of links`） | 按冒号后的子原因处理；悬空链接要修链接目标本身。判定口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表) `链接` 行 |
 
-> `http` / `https` / `rtsp` / `rtp` 不算"被拒绝"——它们被判为 `Remote`，交回**未打补丁的上游实现**，与原生行为一致，也不打日志。所以远程 `.strm` 出现上游警告属于异常（见 4.1）。
+> `http` / `https` / `rtsp` / `rtp` 不算"被拒绝"——它们被判为 `Remote`，交回**未打补丁的上游实现**，媒体源的构造方式与原生 Jellyfin 完全相同，也不打拒绝日志。**但入口检查不是原生的**：远程道用的是更窄的禁字符集，只拒 `"`、反引号、`$` 与所有控制字符；`'` `&` `\|` `;` `<` `>` 在远程道放行（在本地道仍然拒绝）。被这条窄集拒掉的远程 URL 在原生 Jellyfin 里是能播的，这是本插件有意加严的部分，口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表)。所以远程 `.strm` 出现上游警告属于异常（见 4.1）；出现 `STRMFIX: rejected unsafe strm line` 则是被这条窄集拦下了。
 
 ### 4.4 `.strm` 文件不存在 / 只有注释
 
@@ -375,7 +376,7 @@ ls -la "$PLUGINS" | grep -i strmfix
 for d in "$PLUGINS"/*StrmLocal*; do echo "== $d"; ls -la "$d"; done
 
 # 3) 版本号来自两处，都要对
-jq -r '.version' "$PLUGINS"/StrmLocalPathFix/meta.json          # 期望 1.3.0.0
+jq -r '.version' "$PLUGINS"/StrmLocalPathFix/meta.json          # 期望 1.3.1.0
 md5sum "$PLUGINS"/StrmLocalPathFix/StrmLocalPathFix.dll          # 与本地构建产物比对
 
 # 4) 运行期到底加载了哪个版本（权威）
@@ -426,7 +427,7 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 <插件目录>/configurations/StrmLocalPathFix.xml
 ```
 
-删插件目录**不会**删掉它。所以"重装成 1.3.0.0 了但行为还是 1.2 的样子"，八成是这份 XML 里还留着 1.2 时写入的 `<AllowedPathPrefixes>` 元素。
+删插件目录**不会**删掉它。所以"重装成 1.3.1.0 了但行为还是 1.2 的样子"，八成是这份 XML 里还留着 1.2 时写入的 `<AllowedPathPrefixes>` 元素。
 
 ```bash
 cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
@@ -438,12 +439,14 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 | --- | --- |
 | 空（默认） | **允许任意本地绝对路径**，唯一的范围约束是媒体扩展名白名单 |
 | 填了 N 个前缀 | 只接受这 N 个目录树下的目标，**其余全部拒绝** |
+| 填了 `/`（或 `//`、`\`、`C:\`） | **全盘根**，等价于「允许任意本地绝对路径」。1.3.0.0 会把它规范化成空串后静默拒绝一切，1.3.1.0 起按本意解释 |
 
-填的时候注意三条：
+填的时候注意四条：
 
 - 每个前缀一个 `<string>` 元素，不是逗号分隔。
 - 按**目录边界**匹配：`/media/library` **不**匹配 `/media/libraryevil`。
 - 前缀先 `Path.GetFullPath()` 规范化（解析 `..`）再比对，所以写 `../` 或相对路径没意义，写绝对路径。
+- **空白项会被丢弃并打 Warning**（`STRMFIX: ignored N empty AllowedPathPrefixes entry/entries`），不会把范围闸悄悄关掉。日志里出现这行就说明配置写错了，去修 XML。
 
 ```xml
 <?xml version="1.0" encoding="utf-8"?>
@@ -478,13 +481,13 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 
 ### 9.1 远程 `.strm`（`http` / `https` / `rtsp` / `rtp`）——**正常，不是 bug**
 
-补丁对 4 个远程 scheme **完全不干预**，交回未打补丁的上游实现，所以：
+补丁对 4 个远程 scheme **不做任何改写**，交回未打补丁的上游实现（入口仍先过远程道的窄字符集，见 [§4.3](#43-首行被路径策略拒绝了)），所以：
 
 - `Protocol` 是 `Http`（不是 `File`），`IsRemote` 是 `true`；
 - `Path` 与 `.strm` 首行**逐字节相同**；
 - `Container` 是 `strm`，`Size` 是**`.strm` 文本本身的字节数**（几十字节）。
 
-这是上游对远程 URL 的原生行为（不探测容器、不探测真实大小），与本插件无关。**不要**为远程条目断言 `Container != strm`。
+这是上游对远程 URL 的原生行为（不探测容器、不探测真实大小），与本插件无关。**不要**为远程条目断言 `Container != strm`。要区分"上游没探测"和"插件把这条拒了"：后者会留一行 `STRMFIX: rejected unsafe strm line`。
 
 ### 9.2 本地条目却返回 Protocol=strm
 
@@ -497,7 +500,7 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 | 3 | `Enabled` | 接口 `"Enabled": false` | 改回 `true` + 重启 |
 | 4 | 条目是不是 shortcut | 属于"游离行"（`ParentId`/`TopParentId` 为 `NULL`）则永远不覆盖 | 刷新元数据 / 移除重扫，见 [§4.2](#42-这条条目不是-shortcut最常见) |
 | 5 | 首行是否被拒 | 日志 `STRMFIX: rejected ...` | 按原因改，见 [§4.3](#43-首行被路径策略拒绝了) |
-| 6 | 目标文件在不在 | `ls -l <真实路径>` | 悬空 `.strm`：补文件，或修 `.strm` |
+| 6 | 目标文件在不在 | `ls -l <真实路径>` | 悬空 `.strm`：补文件，或修 `.strm`。若日志是 `symbolic link: unresolvable symbolic link`，说明 `.strm` 指向的链接本身悬空——修链接目标，补文件没用 |
 | 7 | 目标文件权限 | `sudo -u jellyfin stat -c%s <真实路径>` | 给 jellyfin 读权限（目录 `x`、文件 `r`） |
 | 8 | 扩展名 | 见 [§8.2 ④](#82-四个必查点) | 加 `ExtraAllowedExtensions` |
 

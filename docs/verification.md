@@ -89,7 +89,7 @@ curl -s -H "$AUTH" "$BASE/Plugins" \
 期望：
 
 ```
-StrmLocalPathFix 1.3.0.0 Active
+StrmLocalPathFix 1.3.1.0 Active
 ```
 
 - `Id` 用**无连字符**形式（`9b0f4a521c6d4f7e9a3b2d8c5e71b4a6`）；带连字符的形式只在 URL 路径里用。
@@ -131,7 +131,7 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 | `IsHealthy` | `true` | 两处补丁都装上了 |
 | `HealthStatus` | `"active: both patches installed"` | 与 `STRMFIX ACTIVE:` 日志行同源 |
 | `Enabled` | `true` | `false` 时补丁装上但全部透传，**`IsHealthy` 依然是 `true`** |
-| `AllowedPathPrefixes` | 按你的策略 | **空数组 = 允许任意本地路径**，不是"禁止" |
+| `AllowedPathPrefixes` | 按你的策略 | **空数组 = 允许任意本地路径**，不是"禁止"；填 `/` 表示全盘根，也是"任意"，与空数组等价 |
 
 `IsHealthy` / `HealthStatus` 是只读运行时状态（`[XmlIgnore]`），不会被写进配置文件，也不能通过 API 改。它们由服务端计算，是除日志之外**最可靠的补丁状态来源**。
 
@@ -205,7 +205,7 @@ curl -s -H "$AUTH" "$BASE/Items/$ITEM/PlaybackInfo" | jq -r '.MediaSources[0].Si
 stat -c%s "$REAL"
 ```
 
-两个数字必须相等。不相等说明 `Path` 指的文件不是你以为了的那个（常见于软链/符号链接指向别处、或路径里有多余的转义）。
+两个数字必须相等。不相等说明 `Path` 指的文件不是你以为了的那个（常见于符号链接指向别处、或路径里有多余的转义）。注意 1.3.1.0 起本地符号链接会被解析：`Path` 报的是**解析后的真实目标**，而不是 `.strm` 里写的那个链接路径，所以拿 `.strm` 首行去 `stat` 也可能对不上——以接口返回的 `Path` 为准。
 
 ### 5.3 两个 API 陷阱
 
@@ -242,7 +242,7 @@ done
 
 ## 6. 远程 `.strm` 回归（确认没破坏原生行为）
 
-这条**必须做**——插件的安全边界之一就是"远程交给上游原实现"。
+这条**必须做**——插件的安全边界之一就是"远程媒体源仍由上游原实现构造"。
 
 ```bash
 for ITEM in <远程条目 GUID1> <远程条目 GUID2>; do
@@ -265,7 +265,9 @@ done
 | `Container` | `"strm"`（**这是正常的**，不要断言它不等于 `strm`） |
 | `Size` | `.strm` 文本本身的字节数（几十字节），不是媒体大小 |
 
-> 上游对远程 URL **不探测容器、不探测真实大小**，`Container=strm` / `Size=<文本字节数>` 是原生行为，与插件无关。远程分支完全不干预、零日志。把这一条写进断言，是为了防止有人"顺手修一下"而破坏远程播放。
+> 上游对远程 URL **不探测容器、不探测真实大小**，`Container=strm` / `Size=<文本字节数>` 是原生行为，与插件无关。补丁对远程分支不做任何改写，默认也不打日志（只有打开 `VerboseLogging` 才会多一行 `STRMFIX shortcut (remote, handled by Jellyfin)`）。把这一条写进断言，是为了防止有人"顺手修一下"而破坏远程播放。
+>
+> 但**入口检查不是原生的**：远程道用的是更窄的禁字符集（只拒 `"`、反引号、`$` 与所有控制字符），`'` `&` `\|` `;` `<` `>` 在这里放行。所以一个在原生 Jellyfin 下能播、但路径里带 `"`、反引号或 `$` 的远程 URL，在本插件下会被拒，日志留一行 `STRMFIX: rejected unsafe strm line`。这是有意的加严，不是回归；完整口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表)。
 
 ---
 
