@@ -17,6 +17,7 @@
 9. [PlaybackInfo 返回 `Container=strm`](#9-playbackinfo-返回-containerstrm)
 10. [其它常见现象](#10-其它常见现象)
 11. [收集证据](#11-收集证据)
+12. [与其它 strm 补丁插件共存](#12-与其它-strm-补丁插件共存)
 
 ---
 
@@ -62,6 +63,7 @@ grep -cF 'STRMFIX DEGRADED' "$LOG"    # 本次部署后新增的才要处理
 | `curl` 一律 **401** | 用了 `X-Emby-Token` 头 | [§10](#10-其它常见现象) |
 | `curl` **400** | 短 id / 非法 `UserId` 参数 | [§10](#10-其它常见现象) |
 | 站点列表一片 `strm`，但单条 `PlaybackInfo` 正常 | 列表走 DB 缓存 | [§10](#10-其它常见现象) |
+| 一半条目生效、一半不生效；或装了本插件后**反而**回到 `strm` | 另一个 strm 补丁插件同时启用，Harmony 补丁顺序不确定 | [§12](#12-与其它-strm-补丁插件共存) |
 
 ---
 
@@ -168,7 +170,7 @@ Prefix 在拒绝时会打自己的 Warning，就在上游那行之前/附近：
 | `not normalizable` | `Path.GetFullPath` 失败 | 检查路径本身 |
 | `normalized value contains a forbidden character` | 规范化之后才出现的禁字符 | 检查 `..` 展开后的结果 |
 | `outside AllowedPathPrefixes` | 目标不在配置的目录树内 | 见 [§8](#8-配置不生效) |
-| `symbolic link: …` | 本地目标是符号链接，且解析后的真实目标没通过复查（`non-media extension` / `target outside AllowedPathPrefixes` / `target contains a forbidden character` / `unresolvable symbolic link` / `too many levels of links`） | 按冒号后的子原因处理；悬空链接要修链接目标本身。判定口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表) `链接` 行 |
+| `symbolic link: …` | 本地目标是符号链接，且解析后的真实目标没通过复查（`non-media extension` / `target outside AllowedPathPrefixes` / `target contains a forbidden character` / `unresolvable symbolic link` / `too many levels of links`） | 按冒号后的子原因处理；悬空链接要修链接目标本身。`too many levels of links` 指的是**同一路径里需要逐层解析的链接分量 ≥ 8 个**（7 个放行、第 8 个即拒），不是「链有多长」——单条链一次解析到末端，深度不受限。判定口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表) `链接` 行 |
 
 > `http` / `https` / `rtsp` / `rtp` 不算"被拒绝"——它们被判为 `Remote`，交回**未打补丁的上游实现**，媒体源的构造方式与原生 Jellyfin 完全相同，也不打拒绝日志。**但入口检查不是原生的**：远程道用的是更窄的禁字符集，只拒 `"`、反引号、`$` 与所有控制字符；`'` `&` `\|` `;` `<` `>` 在远程道放行（在本地道仍然拒绝）。被这条窄集拒掉的远程 URL 在原生 Jellyfin 里是能播的，这是本插件有意加严的部分，口径见 [README 的 `Classify` 分道决策表](../README.md#classify-分道决策表)。所以远程 `.strm` 出现上游警告属于异常（见 4.1）；出现 `STRMFIX: rejected unsafe strm line` 则是被这条窄集拦下了。
 
@@ -598,3 +600,63 @@ curl -s -H "$AUTH" "$BASE/Items/<完整GUID>/PlaybackInfo" \
 ```
 
 贴之前把真实路径、内网地址、令牌替换成占位符——仓库自带 `.\tools\check-privacy.ps1` 可以自查（`exit 0` 才算干净）。
+
+---
+
+## 12. 与其它 strm 补丁插件共存
+
+**结论：不要同时启用两个 strm 补丁插件。** 只留 `StrmLocalPathFix`。
+
+### 12.1 为什么
+
+本插件装的是两处 Harmony 补丁，目标是上游的**私有实现方法**：
+
+| 补丁 | 目标方法 | 作用 |
+| --- | --- | --- |
+| Prefix | `ProbeProvider.FetchShortcutInfo(BaseItem)` | 在判断「是不是远程 URL」之前接管，把本地绝对路径的首行接成 `ShortcutPath` |
+| Postfix | `BaseItem.GetVersionInfo(...)` | 把 `MediaSources` 从 `strm` 改写成本地文件的真实容器/大小/路径 |
+
+任何同类的 strm 补丁插件（把 `.strm` 首行接成本地路径、并让 DirectPlay 成立）都必须补在**同一对方法**上——上游没有第二个可下手的点。于是：
+
+- **顺序不确定。** Harmony 的补丁链按安装顺序执行，而安装顺序取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各插件 `StartAsync` 的完成时序，都不是稳定契约。两个 Prefix 里只要有一个先返回 `false`（短路），后面的就不执行；谁先谁后决定了**哪一份实现生效**。
+- **症状是「一半好一半坏」。** 表现为部分条目 `PlaybackInfo` 正常、部分仍返回 `Container=strm`，而且**换个时间重启可能换成另一批**。这类「不稳定」最容易被误判成「某些 `.strm` 文件写错了」。
+- **`UnpatchAll` 只撤自己那一份。** 两个插件各自在 `StartAsync` 里 `UnpatchAll`，互不知情。卸载/禁用其中一个后，另一个的补丁链可能停在「以为还装着」的状态，只有**重启**才恢复。
+
+### 12.2 实例：JellySTRMprobe
+
+`JellySTRMprobe`（`JellySTRMprobe_1.2.0.0`）是同一作者早期的探针实现，补的正是这对方法。生产环境的插件目录下它**仍然存在**，处于 `Disabled` 状态。
+
+`Disabled` 不等于「不影响」：
+
+- `Disabled` 只是让 Jellyfin 不启动它的 `IHostedService`，**目录还在**；重新启用、或某个升级流程重新认领了那份 `meta.json`，补丁就会装上。
+- 反过来，如果它是**先**装的、后来被禁用，它当年装上的补丁是否已经撤干净，取决于它自己有没有正确 `UnpatchAll`——旧版本未必有。
+
+### 12.3 怎么查、怎么处置
+
+```bash
+PLUGINS=/path/to/plugins          # 常见为 /var/lib/jellyfin/plugins
+
+# 1) 列出所有插件目录，找名字里带 strm / probe / shortcut 的
+ls -1 "$PLUGINS"
+
+# 2) 看它们的 meta.json（名字、版本、guid、是否 disabled 由 Jellyfin 的插件状态决定）
+for d in "$PLUGINS"/*/; do
+  [ -f "$d/meta.json" ] && jq -c '{name, version, guid}' "$d/meta.json"
+done
+```
+
+```bash
+# 3) 运行期确认到底装了哪些 Harmony 补丁：看启动日志里的插件加载与 STRMFIX 行
+LOG=$(ls -t /var/log/jellyfin/jellyfin*.log | head -1)
+grep -E 'Loaded plugin:|STRMFIX (ACTIVE|DEGRADED)' "$LOG" | tail -20
+```
+
+日志里出现 `Loaded plugin: JellySTRMprobe`（或任何第二个 strm 补丁插件）就是共存状态。
+
+处置：
+
+1. **停 Jellyfin**（`systemctl stop jellyfin`）。
+2. 把另一个插件的目录**移出** `plugins/`（不要只靠控制台的 Disabled 开关；移走才能保证它不会被重新认领）。建议先 `mv` 到备份目录，别直接删。
+3. 确认 `plugins/StrmLocalPathFix/` 仍是恰好 3 个文件（`StrmLocalPathFix.dll`、`0Harmony.dll`、`meta.json`），属主是运行 Jellyfin 的用户。
+4. **启动 Jellyfin**，按 [verification.md](verification.md) 重跑一遍：必须看到 `STRMFIX ACTIVE: active: both patches installed`，且 `PlaybackInfo` 抽样全部 `Protocol=File`。
+5. 若此前「一半好一半坏」，这一步之后应当**全部**变好；仍然坏的那些按 [§4](#4-上游-non-remote-strm-path-警告仍出现) / [§9.2](#92-本地条目却返回-protocolstrm) 单独查——那才是文件本身或库结构的问题。

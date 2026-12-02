@@ -113,13 +113,33 @@ Write-Host "jfbin    : $JfBin ($jfbinDlls DLLs; $($RequiredJfAssemblies.Count) r
 #   2. the assembly's own PDB/source references, which PathMap rewrites to a stable virtual root.
 # Both are pinned below so a rebuild on another machine (or in CI) produces the same bytes.
 $gitHead = $null
+$gitDirty = $false
+$gitDirtyCount = 0
 $gitCmd = Get-Command git -ErrorAction SilentlyContinue
 if ($gitCmd) {
     try {
         $gitHead = (& $gitCmd.Source -C $RepoRoot rev-parse HEAD 2>$null)
         if ($LASTEXITCODE -ne 0) { $gitHead = $null }
+        if ($gitHead) {
+            # A dirty tree still reports HEAD, so without this check InformationalVersion would name a
+            # commit whose bytes are not what got compiled -- the "version string proves the artifact"
+            # property silently breaks. Tracked modifications are enough to detect that: untracked
+            # files never enter the build, so -untracked-files=no keeps out\, jfbin\ and the local
+            # privacy denylist from marking every single build dirty.
+            #
+            # The tree is marked, not rejected: this script is also the local iteration loop, and a
+            # hard failure would only teach people to bypass it. A "+dirty" revision keeps the
+            # provenance claim honest and is loud enough that such an artifact is never shipped.
+            $dirtyEntries = @(& $gitCmd.Source -C $RepoRoot status --porcelain --untracked-files=no 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $dirtyEntries.Count -gt 0) {
+                $gitDirty = $true
+                $gitDirtyCount = $dirtyEntries.Count
+            }
+        }
     } catch {
         $gitHead = $null
+        $gitDirty = $false
+        $gitDirtyCount = 0
     }
 }
 if ($gitHead) { $gitHead = $gitHead.Trim() }
@@ -132,8 +152,20 @@ $buildProps = @(
     '-p:ContinuousIntegrationBuild=true'
 )
 if ($gitHead) {
-    $buildProps += "-p:SourceRevisionId=$gitHead"
-    Write-Host "revision : $gitHead" -ForegroundColor DarkGray
+    # The dirty marker goes into SourceRevisionId too, so InformationalVersion itself reads
+    # "<Version>+<sha>+dirty". Printing the warning alone would still leave two different byte
+    # sequences carrying the same version string; this way the string cannot lie about provenance.
+    $revisionLabel = if ($gitDirty) { "$gitHead+dirty" } else { $gitHead }
+    $buildProps += "-p:SourceRevisionId=$revisionLabel"
+    if ($gitDirty) {
+        Write-Host "revision : $revisionLabel" -ForegroundColor Yellow
+        Write-Host "WARNING  : working tree has uncommitted tracked changes - this build does NOT" -ForegroundColor Yellow
+        Write-Host "           correspond to $gitHead. Do not publish these bytes; commit first and" -ForegroundColor Yellow
+        Write-Host "           rebuild, or ship the commit's own artifact." -ForegroundColor Yellow
+        Write-Host "           (dirty files: $gitDirtyCount)" -ForegroundColor Yellow
+    } else {
+        Write-Host "revision : $revisionLabel" -ForegroundColor DarkGray
+    }
 } else {
     Write-Host "revision : <unknown> (git not available; InformationalVersion will not name a commit)" -ForegroundColor Yellow
 }

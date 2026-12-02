@@ -21,7 +21,14 @@
       - an error while scanning is an error, not a pass;
       - a scan that finds implausibly few files is an error, not a pass: a PASS from an empty or
         mis-rooted scan says nothing about the tree;
-      - the built-in list cannot be removed without editing this script.
+      - the built-in list cannot be removed without editing this script;
+      - exclusions match whole directory names and are never applied to a file name by prefix, so
+        outline.md, output-notes.md and everything under output/ or outreach/ is scanned.
+
+    Git history is out of scope by design: this checks the working tree only. A secret that was
+    committed and then removed still has to be rotated, and this script will not tell you it is
+    gone - which is also why a 40-hex value is not excused merely for being an object id. See the
+    note above Test-FullHexIsBenign.
 
     The default location is the one input that may legitimately be absent: the built-in list is
     the shipped policy and the machine list is an addition. Absence there is announced loudly
@@ -65,7 +72,14 @@ $ErrorActionPreference = 'Stop'
 # than no check at all, because it looks like evidence.
 $MinimumScannedFiles = 40
 
-# Directories that are never scanned: VCS metadata, vendored binaries and build output.
+# Directories that are never scanned, matched by whole name only: VCS metadata, vendored binaries and
+# build output. Matching is exact on purpose. A prefix rule ("any segment starting with out") was the
+# previous behaviour and it silently skipped output/, outreach/ and even outline.md - a fail-open,
+# because the exclusion was applied to the file name too.
+#
+# The wildcard entries in .gitignore (out*/, deploy*/) are a .gitignore convenience for scratch
+# folders this project does not create. Scanning a few extra scratch directories is harmless; not
+# scanning a real one is not, so the narrower list wins.
 $ExcludedDirectories = @(
     '.git'
     'jfbin'
@@ -209,8 +223,12 @@ $AllowedIdCodeMatches = @(
 #
 # A pattern that is inherently noisy gets a second look before a match counts as a hit: the filter
 # returns $true when the match is known-benign and must be ignored. Filters are keyed by the exact
-# pattern text, so a pattern can never silently inherit another pattern's exemptions, and they are
-# consulted per match rather than per line, so one benign match cannot mask a real one beside it.
+# pattern text, so a pattern can never silently inherit another pattern's exemptions.
+#
+# Every filter is consulted per match and decides from a window around that match only - never from
+# the whole line. A line-level test let any one context word anywhere on the line exempt every
+# 40-hex value on it, so "db_password = <token>  # commit after rotating" passed as a benign commit
+# id. The window is what makes "one benign match cannot mask a real one beside it" true.
 # ---------------------------------------------------------------------------------------------
 
 # Linux mount roots that are documented placeholders rather than a real host path. Compared as
@@ -221,34 +239,44 @@ $AllowedMountRoots = @(
     '/mnt/mediaevil'
 )
 
-# Words that, on the same line, say what a 40-hex value *is*: a declared digest algorithm, or a
-# git object id that is public by construction.
+# How many characters on each side of a 40-hex match are examined for context. Wide enough to catch
+# "sha256: <hex>" and "git rev-parse <hex>", narrow enough that an unrelated word later on the same
+# line cannot reach the match.
+$FullHexContextWindow = 40
+
+# Shapes that declare what a 40-hex value *is*. Both are anchored to the hex value by structure, not
+# merely present on the same line:
 #
-# A bare "sha" is deliberately absent. "sha <40 hex>" is exactly the shape of a leaked digest, so
-# that line has to fail; only a qualified algorithm name (sha1 / sha-256 / ...) is a declaration.
+#   - a digest algorithm (or etag/checksum/digest) immediately followed by the value,
+#     e.g. "sha256: <hex>" / "etag=<hex>" / "<hex> (sha256)";
+#   - a git command whose output is the value, e.g. "git rev-parse <hex>".
+#
+# High-frequency bare words that used to live here (commit, etag, digest, integrity, checksum,
+# "tree id") are gone as free-floating context. Any normal document mentions them, so one of them
+# anywhere on the line was enough to whitelist a real secret. A bare algorithm name is likewise not
+# enough: "sha <hex>" is exactly the shape of a leaked digest and has to fail. Only a name *bound to
+# the value* by an assignment is a declaration.
 $FullHexContextExempt = @(
-    '\bmd5\b'
-    '\bsha-?1\b'
-    '\bsha-?256\b'
-    '\bsha-?512\b'
-    '\bchecksum\b'
-    '\bdigest\b'
-    '\betag\b'
-    '\bintegrity\b'
-    '\bcommit\b'
-    '\bgit (show|log|rev-parse|cat-file|rev-list)\b'
-    '\b(tree|blob|tag|object) id\b'
+    '(?i)\b(?:md5|sha-?1|sha-?256|sha-?384|sha-?512|blake2b?|crc-?32|etag|checksum|digest)\)?\s*[:=]\s*$'
+    '(?i)\bgit\s+(?:show|log|rev-parse|cat-file|rev-list)\b[^\r\n]{0,32}$'
+)
+
+# The same declaration written after the value, and only in the parenthesised form: "<hex> (sha256)".
+# A bare trailing word is not enough - "<token> sha256" must fail, because the word may simply be
+# the next thing the author wrote.
+$FullHexContextExemptAfter = @(
+    '(?i)^\s*\((?:md5|sha-?1|sha-?256|sha-?384|sha-?512|blake2b?|crc-?32)\)'
 )
 
 $MatchFilters = @{
     '/mnt/[A-Za-z0-9._-]*[A-Za-z0-9_-]' = {
-        param($Line, $Match)
+        param($Line, $Match, $Index)
         $AllowedMountRoots -contains $Match
     }
 
     '\b[0-9a-f]{40,}\b' = {
-        param($Line, $Match)
-        Test-FullHexIsBenign -Line $Line -Match $Match
+        param($Line, $Match, $Index)
+        Test-FullHexIsBenign -Line $Line -Match $Match -Index $Index
     }
 }
 
@@ -301,19 +329,19 @@ function Test-ExcludedPath {
     $relative = [System.IO.Path]::GetRelativePath($Root, $FullName)
     $segments = $relative -split '[\\/]'
 
-    # Any directory segment named like build output or VCS metadata excludes the file.
-    foreach ($segment in $segments[0..([Math]::Max(0, $segments.Length - 2))]) {
+    $fileName = $segments[-1]
+    $directorySegments = @()
+    if ($segments.Length -gt 1) {
+        $directorySegments = $segments[0..($segments.Length - 2)]
+    }
+
+    # Any directory segment named like build output or VCS metadata excludes the file. Whole-name
+    # match only: a directory called output/ or outreach/ is ordinary source and stays in scope.
+    foreach ($segment in $directorySegments) {
         if ($ExcludedDirectories -contains $segment) { return $true }
     }
 
-    if ($ExcludedFileNames -contains $segments[-1]) { return $true }
-
-    # Loose build artefacts that the root .gitignore covers with wildcards (out*, bin*, obj*).
-    foreach ($segment in $segments) {
-        if ($segment -match '^out' -or $segment -match '^bin$' -or $segment -match '^obj$') {
-            return $true
-        }
-    }
+    if ($ExcludedFileNames -contains $fileName) { return $true }
 
     return $false
 }
@@ -329,43 +357,38 @@ function Test-AllowedIdCode {
     return $false
 }
 
-# Does this 40-hex value already exist as an object in the repository that contains the scan root?
-# A commit, tree or blob id that is already in the object database is published history by
-# definition, not a secret.
+# Is this 40-hex match known-benign? Context is taken from a window around the match, never from
+# the whole line: two 40-hex values on one line are judged independently, so a benign one cannot
+# mask a real one beside it.
 #
-# Only consulted when the scan root is inside a git work tree, which is resolved once at startup:
-# outside a repository there is no evidence either way, so the match is reported (fail-closed)
-# rather than assumed benign. Answers are cached, and every failure path returns $false.
-function Test-GitObjectExists {
-    param([string] $Id)
-
-    if (-not $script:InGitWorkTree) { return $false }
-    if ($script:GitObjectCache.ContainsKey($Id)) { return $script:GitObjectCache[$Id] }
-
-    $exists = $false
-    try {
-        & $script:GitCommand -C $script:ScanRoot cat-file -e $Id 2>$null
-        $exists = ($LASTEXITCODE -eq 0)
-    }
-    catch {
-        $exists = $false
-    }
-
-    $script:GitObjectCache[$Id] = $exists
-    return $exists
-}
-
-# Is this 40-hex match known-benign? Two independent reasons, cheapest first:
-#   1. the line declares what the value is (checksum algorithm / git object id);
-#   2. the value resolves to an object that already exists in this repository.
+# There is deliberately no "the value exists as a git object" exemption. `git cat-file -e` answers
+# "is this id in the object database", which is equally true for unreachable objects: history the
+# author deleted, rewrote or force-pushed away still answers yes, so a secret from a dropped commit
+# was exempted forever. Only reachable objects are published history, and checking that costs a full
+# `git rev-list --all --objects` walk on every scan; the exemption bought nothing in practice (the
+# tracked tree contains no standalone 40-hex value at all), so it is removed rather than paid for.
+# A digest that really is a published git id is still accepted, by the "git rev-parse <hex>" context
+# rule above, which says so at the point of use instead of trusting the object database.
 function Test-FullHexIsBenign {
-    param([string] $Line, [string] $Match)
+    param([string] $Line, [string] $Match, [int] $Index)
+
+    $beforeStart = [Math]::Max(0, $Index - $FullHexContextWindow)
+    $beforeLength = $Index - $beforeStart
+    $before = $Line.Substring($beforeStart, $beforeLength)
+
+    $afterStart = $Index + $Match.Length
+    $afterLength = [Math]::Min($FullHexContextWindow, [Math]::Max(0, $Line.Length - $afterStart))
+    $after = $Line.Substring($afterStart, $afterLength)
 
     foreach ($context in $FullHexContextExempt) {
-        if ($Line -match $context) { return $true }
+        if ($before -match $context) { return $true }
     }
 
-    return (Test-GitObjectExists -Id $Match)
+    foreach ($context in $FullHexContextExemptAfter) {
+        if ($after -match $context) { return $true }
+    }
+
+    return $false
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -386,22 +409,6 @@ $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
 # error. Only the *default* location may be absent, and then only loudly.
 $denylistWasSpecified = $PSBoundParameters.ContainsKey('DenylistPath')
 if (-not $DenylistPath) { $DenylistPath = Join-Path $Path 'tools/privacy-denylist.txt' }
-
-$script:ScanRoot = $Path
-$script:GitObjectCache = @{}
-$script:GitCommand = $null
-$script:InGitWorkTree = $false
-$gitCandidate = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($gitCandidate) {
-    $script:GitCommand = $gitCandidate.Source
-    try {
-        & $script:GitCommand -C $Path rev-parse --is-inside-work-tree 2>$null | Out-Null
-        $script:InGitWorkTree = ($LASTEXITCODE -eq 0)
-    }
-    catch {
-        $script:InGitWorkTree = $false
-    }
-}
 
 # Load the machine-specific list.
 $patterns = New-Object System.Collections.Generic.List[object]
@@ -503,7 +510,7 @@ foreach ($file in $files) {
 
                     $filter = $null
                     if ($MatchFilters.ContainsKey($r.Text)) { $filter = $MatchFilters[$r.Text] }
-                    if ($filter -and (& $filter -Line $line -Match $m.Value)) { continue }
+                    if ($filter -and (& $filter -Line $line -Match $m.Value -Index $m.Index)) { continue }
 
                     $matched = $m.Value
                     break

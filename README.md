@@ -45,6 +45,17 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 
 > 不要额外拷入 `StrmLocalPathFix.deps.json`、`.pdb`、`.xml` —— 它们会让插件主机把 `0Harmony.dll` 解析进插件的 collectible 加载上下文，导致补丁静默失效。
 
+## 不要与其它 strm 补丁插件同时启用
+
+本插件靠 Harmony 在运行期改写两个上游方法：`ProbeProvider.FetchShortcutInfo` 与 `BaseItem.GetVersionInfo`。**任何**其它做同一件事的插件（把 `.strm` 首行接成本地路径、改写 `GetVersionInfo` 让 DirectPlay 成立）都会和它抢同一对补丁点：
+
+- Harmony 的补丁链顺序取决于各插件的加载顺序，而加载顺序不是稳定契约（取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各自 `StartAsync` 的完成时序）。两个 Prefix 谁先返回 `false`（短路）不确定，结果可能是「一半条目生效、一半不生效」，也可能是两者互相覆盖后回到 `strm`。
+- 两者各自都会在 `StartAsync` 里 `UnpatchAll` 自己的补丁，但 `UnpatchAll` 只撤自己那一份；卸载其中一个插件后，另一个的补丁链可能停在「以为还装着」的状态，只有重启才恢复。
+
+实例：**JellySTRMprobe**（`JellySTRMprobe_1.2.0.0`，同一作者的早期探针实现）补的就是这对方法。它在插件目录里**处于 `Disabled` 状态也仍然需要确认**：`Disabled` 只表示 Jellyfin 不启用它（不跑它的 `IHostedService`，因此当前不装补丁），**目录和 `meta.json` 都还在**——重新启用、或某次升级/重装流程重新认领了那份 `meta.json`，补丁就会装上；而你无法从插件列表看出它过去是否曾经启用过、当年那份补丁有没有撤干净。
+
+处置：**只留一个**。确认方式与卸载步骤见 [troubleshooting.md §12](docs/troubleshooting.md#12-与其它-strm-补丁插件共存)。
+
 ## 配置界面
 
 插件实现了 Jellyfin 的 `IHasWebPages`，所以配置页和其它官方插件一样内嵌在仪表盘里，**不需要额外部署任何静态文件**。
@@ -111,7 +122,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 6. `Path.GetFullPath` 规范化 → 失败则拒绝；规范化之后**再做一次**禁字符检查。
 7. **媒体扩展名白名单** → 非白名单后缀（`.txt`、`.json`、`.pem`、无后缀……）一律拒绝并打 `STRMFIX: rejected non-media extension`。这是默认放行任意本地路径时唯一始终生效的范围约束。
 8. 目录边界前缀校验 → **仅在 `AllowedPathPrefixes` 非空时生效**；不在范围内则拒绝。
-9. **符号链接解析** → 本地目标若是链接，解析到最终目标后再做第 2、6、7、8 道闸的复查；链接本身不构成绕过通道（见下表 `链接` 行）。
+9. **符号链接解析** → 本地目标若是符号链接，解析到最终目标后再做第 2、6、7、8 道闸的复查；链接本身不构成绕过通道（见下表 `链接` 行）。**硬链接不在此列**——它不是重解析点，无法从路径上识别，见「已知限制」第 7 条。
 
 ### `Classify` 分道决策表
 
@@ -123,7 +134,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 | **字符** | 拒 `"` 反引号 `$` + 所有控制字符；**放行** `'` `&` `\|` `;` `<` `>` | 拒 `"` `'` 反引号 `$` `&` `\|` `;` `<` `>` 共 9 个 + 所有控制字符 | 含上述任一字符的本地路径 |
 | **扩展名** | 不检查（远程 URL 的 path 后缀无意义，`?X-Amz-Signature=…` 之类查询串更不可靠） | 必须在白名单内（含 `ExtraAllowedExtensions`） | 非白名单后缀，如 `/etc/shadow`、`/x.txt` |
 | **前缀** | 不适用（`AllowedPathPrefixes` 只约束本地目标） | `AllowedPathPrefixes` 为空 → 任意；非空 → 必须落在某个前缀的目录边界内 | 落在所有前缀之外 |
-| **链接** | 不适用 | 解析到最终目标后重新走字符 / 扩展名 / 前缀；悬空链接、循环、超过 8 层 → 拒绝 | 解析失败或目标不合规 |
+| **链接** | 不适用 | 解析到最终目标后重新走字符 / 扩展名 / 前缀；悬空链接、循环、同一路径中需逐层解析的链接分量 ≥ 8 个 → 拒绝。**单条链的深度不受限**（一次解析到末端，40 跳也放行） | 解析失败或目标不合规 |
 | **scheme** | 上述 4 个 | 无 scheme | `file://` `ftp://` `udp://` `rtmp://` `smb://` 等其它任何 `://` |
 
 远程道之所以能用更窄的字符集，是因为这些值最终进的是 ffmpeg 的 URL 参数位而非文件系统路径：`'`、`&`、`|`、`;`、`<`、`>` 在引号内是惰性的，而 `"`、反引号、`$` 与换行在任何 shell / 命令行拼接语境下都仍然危险。**代价**是少数在原生 Jellyfin 下能用的远程 URL（例如路径里带 `$` 的）在这里会被拒；这属于有意的取舍，不是 bug。需要这类 URL 时，请把 `.strm` 指向一个本地代理。
@@ -140,6 +151,15 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 4. **上游改方法签名会 DEGRADED，而非静默失效。** 两处补丁任一装不上就 `UnpatchAll` 全撤，服务器回到完全原生状态并只打一行 `STRMFIX DEGRADED:`，绝不留下「Prefix 装了、Postfix 没装」的半补丁状态。
 5. `.strm` 只读第一条有效行（跳过空行与 `#` 注释）；只处理 `Video` 不处理 `Audio`；`Bitrate` 不重算、`SupportsDirectStream` 置 `true`、`MediaStreams` 可能为空（受上游 `EnableRemoteContentProbe` 闸门约束），均不影响 DirectPlay。
 6. **仓库的 git 历史保留早期开发阶段的示例路径。** 当前工作树已全部脱敏为文档化的示例路径（`/mnt/media`、`/media/library`、`EXAMPLE-001`、`192.0.2.10` 等），但历史提交中仍可看到提交者本机的目录结构。历史未被改写是有意选择；代码本身不包含任何凭据，仓库里出现的路径都是开发期的本地路径。若你需要引用本仓库，请以当前工作树为准。
+7. **硬链接不做解析，其安全性依赖文件系统权限。** 第 9 道闸解析的是**符号链接**：实现上逐段读 `FileInfo.LinkTarget`，而硬链接不是重解析点，`LinkTarget` 对它返回 `null`——因此一个名为 `movie.mp4` 的硬链接指向哪份 inode，从路径上根本看不出来，`Classify` 会判成 `LocalFile` 并照常放行。实测（Windows，`CreateHardLinkW`）确认：对 `media\movie.mp4` 与 `secret.txt` 建硬链后 `LinkTarget` 为 `null`、`Classify` 返回 `LocalFile`、且能读到 `secret.txt` 的内容。
+
+   这不构成插件侧的绕过通道，因为**造硬链接本身就需要目标文件的读权限 + 媒体目录的写权限**，而这套权限组合已经等价于「能读那个文件」。真正兜底的是文件系统与内核策略，不是本插件：
+
+   - Linux 上 `fs.protected_hardlinks=1`（Debian/Ubuntu 默认）禁止对**不属于自己**且不可写的文件建硬链，直接掐掉了「低权限用户硬链到别人的 secret」这条路；
+   - 硬链接不能跨文件系统，媒体库与敏感目录若不在同一个 mount 上（例如媒体在 `/mnt/media`、系统盘在 `/`），链接根本建不出来；
+   - 文件权限位跟着 inode 走：硬链不会让 `0600` 的文件变得可读。
+
+   换句话说，能造出这种硬链的账号，本来就能直接读那个文件——**该防的是「媒体库目录不要给不可信账号写权限」**（见上文 **使用约束**），而不是指望路径策略识别硬链接。用 `AllowedPathPrefixes` 收窄范围对硬链同样无效：硬链的路径就在范围内，只是内容来自别处。
 
 ## 关于 v1.2.0.0 及更早版本
 
