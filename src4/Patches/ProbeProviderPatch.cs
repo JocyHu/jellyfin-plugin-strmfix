@@ -88,23 +88,9 @@ internal static class ProbeProviderPatch
                 return true;
             }
 
-            string? shortcutPath = null;
-            foreach (var rawLine in File.ReadAllLines(path))
-            {
-                var line = NormalizeStrmLine(rawLine);
-                if (string.IsNullOrWhiteSpace(line))
-                {
-                    continue;
-                }
-
-                if (line.StartsWith('#'))
-                {
-                    continue;
-                }
-
-                shortcutPath = line;
-                break;
-            }
+            // Shared with ProbeProviderFetchVideoInfoPatch so the two code paths cannot disagree
+            // about tabs, CRLF or comment lines.
+            var shortcutPath = StrmLine.ReadFirstUsableLine(path);
 
             if (shortcutPath is null)
             {
@@ -173,19 +159,5 @@ internal static class ProbeProviderPatch
             Plugin.Log.LogError(ex, "STRMFIX FAILED: ProbeProvider.FetchShortcutInfo: {Message}", ex.Message);
             return true;
         }
-    }
-
-    /// <summary>
-    /// Mirrors <c>ProbeProvider.NormalizeStrmLine</c> (private in Jellyfin): strips tabs, CR, LF and trims.
-    /// </summary>
-    /// <param name="line">Raw line.</param>
-    /// <returns>Normalized line.</returns>
-    private static string NormalizeStrmLine(string line)
-    {
-        return line
-            .Replace("\t", string.Empty, StringComparison.Ordinal)
-            .Replace("\r", string.Empty, StringComparison.Ordinal)
-            .Replace("\n", string.Empty, StringComparison.Ordinal)
-            .Trim();
     }
 }

@@ -30,7 +30,7 @@ public sealed class StrmFixService : IHostedService
             var log = _loggerFactory.CreateLogger("StrmLocalPathFix");
 
             // targetAbi in meta.json is a *minimum* version: Jellyfin 14.x will still load this
-            // assembly. Both patched methods are private implementation details that a future
+            // assembly. Every patched method is a private implementation detail that a future
             // release may rename, and a partially applied patch set is worse than no patch at all,
             // so refuse anything that is not the supported major version - and refuse it before
             // 0Harmony is even loaded, so an unsupported server is left completely untouched.

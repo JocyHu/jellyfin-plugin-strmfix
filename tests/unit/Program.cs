@@ -115,6 +115,71 @@ static int Run()
     // ---- 5. .strm file must be byte-identical after everything ----
     Check(".strm unmodified", File.ReadAllText(strm).Length, ("\t " + mp4 + " \r\n# a comment\nhttp://example.com/other.mp4\n").Length);
 
+    // ---- 6. Stale IsShortcut=false row: the additional-parts bug ----
+    // This is the shape of a migrated CD2/CD3 row: a Video whose .strm path is real but whose
+    // IsShortcut flag was never set, because Jellyfin only assigns it while resolving a new item.
+    var stalePatch = plugin.GetType("StrmLocalPathFix.Patches.StaleShortcutRepairPatch", true)!;
+    var stalePrefix = stalePatch.GetMethod("Prefix", BindingFlags.Public | BindingFlags.Static)!;
+
+    var stale = (dynamic)Activator.CreateInstance(videoType)!;
+    stale.Path = strm;
+    stale.IsShortcut = false;
+    stale.ShortcutPath = null;
+
+    stalePrefix.Invoke(null, new object?[] { stale });
+    Console.WriteLine("StaleShortcutRepairPatch.Prefix (stale row):");
+    Check("IsShortcut repaired", (bool)stale.IsShortcut, true);
+    Check("ShortcutPath", (string?)stale.ShortcutPath, mp4);
+
+    // ---- 7. Stale row whose .strm points at a non-media file must stay rejected ----
+    var hostile = Path.Combine(work, "hostile.strm");
+    File.WriteAllText(hostile, "/etc/passwd\n");
+
+    var hostileItem = (dynamic)Activator.CreateInstance(videoType)!;
+    hostileItem.Path = hostile;
+    hostileItem.IsShortcut = false;
+    hostileItem.ShortcutPath = null;
+
+    stalePrefix.Invoke(null, new object?[] { hostileItem });
+    Console.WriteLine("StaleShortcutRepairPatch.Prefix (hostile target):");
+    Check("IsShortcut still false", (bool)hostileItem.IsShortcut, false);
+    Check("ShortcutPath still empty", (string?)hostileItem.ShortcutPath, null);
+
+    // The postfix must not publish it either, even though it now has a readable first line.
+    var hostileSource = new MediaBrowser.Model.Dto.MediaSourceInfo
+    {
+        Path = hostile,
+        Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.File,
+        IsRemote = false,
+        Container = "strm",
+        SupportsDirectStream = false,
+        VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile
+    };
+    var hostileArgs = new object?[] { hostileItem, hostileSource };
+    postfix.Invoke(null, hostileArgs);
+    var hostileResult = (MediaBrowser.Model.Dto.MediaSourceInfo)hostileArgs[1]!;
+    Console.WriteLine("BaseItemPatch.Postfix (hostile .strm fallback):");
+    Check("Path not published", hostileResult.Path, hostile);
+    Check("Container not published", hostileResult.Container, "strm");
+
+    // ---- 8. Comment-only .strm on a stale row: nothing to repair ----
+    var commentsOnly = Path.Combine(work, "comments.strm");
+    File.WriteAllText(commentsOnly, "# only a comment\n\n");
+
+    var commentItem = (dynamic)Activator.CreateInstance(videoType)!;
+    commentItem.Path = commentsOnly;
+    commentItem.IsShortcut = false;
+    commentItem.ShortcutPath = null;
+
+    stalePrefix.Invoke(null, new object?[] { commentItem });
+    Console.WriteLine("StaleShortcutRepairPatch.Prefix (comment-only .strm):");
+    Check("IsShortcut untouched", (bool)commentItem.IsShortcut, false);
+    Check("ShortcutPath untouched", (string?)commentItem.ShortcutPath, null);
+
+    // ---- 9. Every .strm file must still be byte-identical ----
+    Check("hostile .strm unmodified", File.ReadAllText(hostile), "/etc/passwd\n");
+    Check("comment .strm unmodified", File.ReadAllText(commentsOnly), "# only a comment\n\n");
+
     Directory.Delete(work, true);
     Console.WriteLine(failures == 0 ? "RUNTIME: PASS" : $"RUNTIME: FAILED ({failures})");
     return failures;
@@ -192,3 +257,4 @@ static string TestRoot()
 
     return Path.GetFullPath(Path.Combine(Path.GetTempPath(), "strmfix-testroot"));
 }
+

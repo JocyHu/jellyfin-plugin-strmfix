@@ -58,8 +58,21 @@
                                 <span>启用补丁</span>
                             </label>
                             <div class="fieldDescription">
-                                总开关。关闭时两处补丁全部透传，行为完全等同于原生 Jellyfin；
+                                总开关。关闭时三处补丁全部透传，行为完全等同于原生 Jellyfin；
                                 关闭后仍然保留在插件列表里。
+                            </div>
+                        </div>
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
+                                <input is="emby-checkbox" type="checkbox" id="repairStaleShortcutItems" />
+                                <span>修复旧库 additional parts</span>
+                            </label>
+                            <div class="fieldDescription">
+                                用于修复 Jellyfin 升级后 additional parts（CD2/CD3…）无法播放的旧库。
+                                这些条目的 IsShortcut 停在 false，Jellyfin 因此不会读取 .strm 文件，
+                                媒体源仍指向 .strm 本身。开启后会在探测前补上该标记，让条目拿到真实的分辨率、
+                                码率与时长。仅对目标行通过安全检查的条目生效。
                             </div>
                         </div>
 
@@ -370,6 +383,7 @@
 
                     var enabled = document.querySelector('#enabled');
                     var verbose = document.querySelector('#verboseLogging');
+                    var repair = document.querySelector('#repairStaleShortcutItems');
                     var prefixes = document.querySelector('#allowedPathPrefixes');
                     var extensions = document.querySelector('#extraAllowedExtensions');
 
@@ -379,6 +393,10 @@
 
                     if (verbose) {
                         verbose.checked = config.VerboseLogging === true;
+                    }
+
+                    if (repair) {
+                        repair.checked = config.RepairStaleShortcutItems !== false;
                     }
 
                     if (prefixes) {
@@ -431,11 +449,13 @@
 
                         var enabled = document.querySelector('#enabled');
                         var verbose = document.querySelector('#verboseLogging');
+                        var repair = document.querySelector('#repairStaleShortcutItems');
                         var prefixes = document.querySelector('#allowedPathPrefixes');
                         var extensions = document.querySelector('#extraAllowedExtensions');
 
                         config.Enabled = enabled ? enabled.checked : true;
                         config.VerboseLogging = verbose ? verbose.checked : false;
+                        config.RepairStaleShortcutItems = repair ? repair.checked : true;
                         config.AllowedPathPrefixes = prefixes ? textToArray(prefixes.value) : [];
                         config.ExtraAllowedExtensions = extensions ? textToArray(extensions.value) : [];
 

@@ -2,7 +2,7 @@
 
 让 Jellyfin 重新把 `.strm` 里指向**本地绝对路径**的目标当作真实媒体源暴露出来 —— 不修改 `.strm` 文件一个字节。
 
-Jellyfin 10.11.7+ / 13.x 出于安全修复 [GHSA-j2hf-x4q5-47j3](https://github.com/jellyfin/jellyfin/security/advisories/GHSA-j2hf-x4q5-47j3) 主动丢弃 `.strm` 中指向本地磁盘的绝对路径（只接受 `http` / `https` / `rtsp` / `rtp`）。本插件用 Lib.Harmony 2.4.3 在运行时给 `ProbeProvider.FetchShortcutInfo`（Prefix）与 `BaseItem.GetVersionInfo`（Postfix）打补丁，把这些路径重新按 `MediaProtocol.File` 暴露成可用媒体源。
+Jellyfin 10.11.7+ / 13.x 出于安全修复 [GHSA-j2hf-x4q5-47j3](https://github.com/jellyfin/jellyfin/security/advisories/GHSA-j2hf-x4q5-47j3) 主动丢弃 `.strm` 中指向本地磁盘的绝对路径（只接受 `http` / `https` / `rtsp` / `rtp`）。本插件用 Lib.Harmony 2.4.3 在运行时给 `FFProbeVideoInfo.GetMediaInfo`（Prefix，修复陈旧的 `IsShortcut=false`）、`ProbeProvider.FetchShortcutInfo`（Prefix）与 `BaseItem.GetVersionInfo`（Postfix）打补丁，把这些路径重新按 `MediaProtocol.File` 暴露成可用媒体源。
 
 ## 文档
 
@@ -47,12 +47,12 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 
 ## 不要与其它 strm 补丁插件同时启用
 
-本插件靠 Harmony 在运行期改写两个上游方法：`ProbeProvider.FetchShortcutInfo` 与 `BaseItem.GetVersionInfo`。**任何**其它做同一件事的插件（把 `.strm` 首行接成本地路径、改写 `GetVersionInfo` 让 DirectPlay 成立）都会和它抢同一对补丁点：
+本插件靠 Harmony 在运行期改写三个上游方法：`FFProbeVideoInfo.GetMediaInfo`、`ProbeProvider.FetchShortcutInfo` 与 `BaseItem.GetVersionInfo`。**任何**其它做同一件事的插件（把 `.strm` 首行接成本地路径、改写 `GetVersionInfo` 让 DirectPlay 成立）都会和它抢同一组补丁点：
 
-- Harmony 的补丁链顺序取决于各插件的加载顺序，而加载顺序不是稳定契约（取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各自 `StartAsync` 的完成时序）。两个 Prefix 谁先返回 `false`（短路）不确定，结果可能是「一半条目生效、一半不生效」，也可能是两者互相覆盖后回到 `strm`。
+- Harmony 的补丁链顺序取决于各插件的加载顺序，而加载顺序不是稳定契约（取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各自 `StartAsync` 的完成时序）。两边各自挂在同一个方法上的 Prefix 谁先返回 `false`（短路）不确定，结果可能是「一半条目生效、一半不生效」，也可能是两者互相覆盖后回到 `strm`。
 - 两者各自都会在 `StartAsync` 里 `UnpatchAll` 自己的补丁，但 `UnpatchAll` 只撤自己那一份；卸载其中一个插件后，另一个的补丁链可能停在「以为还装着」的状态，只有重启才恢复。
 
-实例：**JellySTRMprobe**（`JellySTRMprobe_1.2.0.0`，同一作者的早期探针实现）补的就是这对方法。它在插件目录里**处于 `Disabled` 状态也仍然需要确认**：`Disabled` 只表示 Jellyfin 不启用它（不跑它的 `IHostedService`，因此当前不装补丁），**目录和 `meta.json` 都还在**——重新启用、或某次升级/重装流程重新认领了那份 `meta.json`，补丁就会装上；而你无法从插件列表看出它过去是否曾经启用过、当年那份补丁有没有撤干净。
+实例：**JellySTRMprobe**（`JellySTRMprobe_1.2.0.0`，同一作者的早期探针实现）补的就是这组方法。它在插件目录里**处于 `Disabled` 状态也仍然需要确认**：`Disabled` 只表示 Jellyfin 不启用它（不跑它的 `IHostedService`，因此当前不装补丁），**目录和 `meta.json` 都还在**——重新启用、或某次升级/重装流程重新认领了那份 `meta.json`，补丁就会装上；而你无法从插件列表看出它过去是否曾经启用过、当年那份补丁有没有撤干净。
 
 处置：**只留一个**。确认方式与卸载步骤见 [troubleshooting.md §12](docs/troubleshooting.md#12-与其它-strm-补丁插件共存)。
 
@@ -70,8 +70,9 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 
 | 区域 | 说明 |
 | --- | --- |
-| **运行状态** | 只读。绿色「正常」表示两处补丁都装上了；红色「未生效」时右侧给出具体原因（版本不支持、`0Harmony.dll` 缺失、上游签名变动等）。这两个值由服务端计算，页面上改不了，也不会被写回配置文件。 |
-| **启用补丁** | 对应 `Enabled`。关闭后两处补丁全部透传，行为完全等同于原生 Jellyfin。 |
+| **运行状态** | 只读。绿色「正常」表示全部补丁都装上了；红色「未生效」时右侧给出具体原因（版本不支持、`0Harmony.dll` 缺失、上游签名变动等）。这两个值由服务端计算，页面上改不了，也不会被写回配置文件。 |
+| **启用补丁** | 对应 `Enabled`。关闭后全部补丁透传，行为完全等同于原生 Jellyfin。 |
+| **修复旧库 additional parts** | 对应 `RepairStaleShortcutItems`，默认开启。修复迁移后 `IsShortcut` 停在 `false` 的 `.strm` 条目（典型是 CD2/CD3 等 additional parts，播放到的是 `.strm` 文本而不是视频）。关闭后回到旧行为：只处理本来就带该标记的条目。 |
 | **详细日志** | 对应 `VerboseLogging`。开启后逐条打印被接受的路径映射，排障用。 |
 | **允许的本地路径前缀** | 对应 `AllowedPathPrefixes`，一行一个目录。**留空表示允许任意本地路径**（此时唯一的范围约束是扩展名白名单）。 |
 | **额外允许的扩展名** | 对应 `ExtraAllowedExtensions`，一行一个，不含点，`m2ts` / `.m2ts` / `*.m2ts` 等价。 |
@@ -90,6 +91,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 <?xml version="1.0" encoding="utf-8"?>
 <PluginConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <Enabled>true</Enabled>
+  <RepairStaleShortcutItems>true</RepairStaleShortcutItems>
   <VerboseLogging>false</VerboseLogging>
   <AllowedPathPrefixes />
   <ExtraAllowedExtensions />
@@ -98,7 +100,8 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `Enabled` | `true` | 总开关。`false` 时两处补丁全部透传，行为完全等同于原生 Jellyfin。 |
+| `Enabled` | `true` | 总开关。`false` 时全部补丁透传，行为完全等同于原生 Jellyfin。 |
+| `RepairStaleShortcutItems` | `true` | 修复陈旧 `IsShortcut=false` 的 `.strm` 条目（迁移后 CD2/CD3 等 additional parts 播不了的根因）。开启时在探测前补上标记，让条目拿到真实的分辨率、码率与时长；关闭后回到旧行为，只处理本来就带该标记的条目。 |
 | `VerboseLogging` | `false` | 逐条打印被接受的映射，排障用，平时关闭。 |
 | `AllowedPathPrefixes` | 空（不限制目录） | **可选的收窄手段**。留空表示允许任意本地路径；填了则只接受这些目录树下的目标，每个前缀一个 `<string>` 元素。按目录边界匹配（`/mnt/media` 不匹配 `/mnt/mediaevil`）；先 `Path.GetFullPath()` 规范化（解析 `..`）再比对前缀。填 `/` 表示全盘根（等价于不限制）；空白项会被丢弃并打 Warning，不会把范围闸悄悄关掉。 |
 | `ExtraAllowedExtensions` | 空 | 追加媒体扩展名，大小写不敏感，`m2ts` / `.m2ts` / `*.m2ts` 三种写法等价。内置白名单见下。 |
@@ -148,7 +151,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 1. **仅支持 Jellyfin 13.x。** 补丁目标是私有实现细节，插件在 `StartAsync` 里先做运行时版本闸门，主版本不等于 13 就直接 DEGRADED，**连 Harmony 都不加载**。`meta.json` 的 `targetAbi` 只是**下限**，Jellyfin 不会因 ABI 不匹配拒绝加载；升级到 14+ 必须重新构建插件。
 2. **只支持本地绝对路径，以及上游本来就支持的 `http` / `https` / `rtsp` / `rtp`。** 其它 scheme（`file://`、`ftp://`、`udp://`、`rtmp://`、`smb://` 等）一律拒绝。
 3. **`0Harmony.dll` 必须随安装包一起分发。** `meta.json` 的 `assemblies` 只列 `StrmLocalPathFix.dll`：上游 `PluginLoadContext` 是 collectible ALC，Harmony 在其中无法工作（`NotSupportedException: Resolving to a collectible assembly is not supported`）。插件由 `HarmonyBootstrap.EnsureLoaded()` 通过 `AssemblyLoadContext.Default.LoadFromAssemblyPath` 从插件目录自行加载它 —— 所以它不在 `assemblies` 里，但**必须与主 DLL 同目录**。缺了它插件只会 DEGRADED，不会让服务器起不来。
-4. **上游改方法签名会 DEGRADED，而非静默失效。** 两处补丁任一装不上就 `UnpatchAll` 全撤，服务器回到完全原生状态并只打一行 `STRMFIX DEGRADED:`，绝不留下「Prefix 装了、Postfix 没装」的半补丁状态。
+4. **上游改方法签名会 DEGRADED，而非静默失效。** 任一补丁装不上就 `UnpatchAll` 全撤，服务器回到完全原生状态并只打一行 `STRMFIX DEGRADED:`，绝不留下「Prefix 装了、Postfix 没装」的半补丁状态。
 5. `.strm` 只读第一条有效行（跳过空行与 `#` 注释）；只处理 `Video` 不处理 `Audio`；`Bitrate` 不重算、`SupportsDirectStream` 置 `true`、`MediaStreams` 可能为空（受上游 `EnableRemoteContentProbe` 闸门约束），均不影响 DirectPlay。
 6. **仓库的 git 历史保留早期开发阶段的示例路径。** 当前工作树已全部脱敏为文档化的示例路径（`/mnt/media`、`/media/library`、`EXAMPLE-001`、`192.0.2.10` 等），但历史提交中仍可看到提交者本机的目录结构。历史未被改写是有意选择；代码本身不包含任何凭据，仓库里出现的路径都是开发期的本地路径。若你需要引用本仓库，请以当前工作树为准。
 7. **硬链接不做解析，其安全性依赖文件系统权限。** 第 9 道闸解析的是**符号链接**：实现上逐段读 `FileInfo.LinkTarget`，而硬链接不是重解析点，`LinkTarget` 对它返回 `null`——因此一个名为 `movie.mp4` 的硬链接指向哪份 inode，从路径上根本看不出来，`Classify` 会判成 `LocalFile` 并照常放行。实测（Windows，`CreateHardLinkW`）确认：对 `media\movie.mp4` 与 `secret.txt` 建硬链后 `LinkTarget` 为 `null`、`Classify` 返回 `LocalFile`、且能读到 `secret.txt` 的内容。
@@ -189,7 +192,7 @@ curl -s -H 'Authorization: MediaBrowser Token="<token>"' \
 #  "IsHealthy":true,"HealthStatus":"active: both patches installed"}
 ```
 
-`IsHealthy` 为 `true` 即两处补丁都装上了。
+`IsHealthy` 为 `true` 即全部补丁都装上了。
 
 **3. 播放信息接口**（唯一权威判据）：
 

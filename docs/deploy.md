@@ -247,11 +247,12 @@ LOG=$(ls -t /var/log/jellyfin/jellyfin*.log | head -1)
 grep -F 'STRMFIX' "$LOG"
 ```
 
-期望 5 行：
+期望 6 行：
 
 ```
 [INF] STRMFIX server version: 13.0.0.0 (jellyfin)
 [INF] STRMFIX bootstrap: 0Harmony loaded in a non-collectible context
+[INF] STRMFIX patched: FFProbeVideoInfo.GetMediaInfo
 [INF] STRMFIX patched: ProbeProvider.FetchShortcutInfo
 [INF] STRMFIX patched: BaseItem.GetVersionInfo
 [INF] STRMFIX ACTIVE: active: both patches installed

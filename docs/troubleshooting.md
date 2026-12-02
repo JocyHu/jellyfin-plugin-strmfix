@@ -2,7 +2,7 @@
 
 本插件只有一个失败信号可 grep：**`STRMFIX DEGRADED:`**（Error 级别，行内自带原因）。健康信号是 **`STRMFIX ACTIVE:`**。
 
-但要先记住一个语义：**`DEGRADED` 的意思是「两处补丁都没装上，服务器已完全回到原生状态」**，不会出现「只打了一半」的中间态——`StrmFixPatcher` 任一失败就 `UnpatchAll` 全撤，然后只打一行错误。所以这行日志出现时，不要去找"哪个补丁没生效"，答案是「两个都没生效」。
+但要先记住一个语义：**`DEGRADED` 的意思是「补丁一个都没装上，服务器已完全回到原生状态」**，不会出现「只打了一半」的中间态——`StrmFixPatcher` 任一失败就 `UnpatchAll` 全撤，然后只打一行错误。所以这行日志出现时，不要去找"哪个补丁没生效"，答案是「三个都没生效」。
 
 目录：
 
@@ -77,6 +77,7 @@ grep -cF 'STRMFIX DEGRADED' "$LOG"    # 本次部署后新增的才要处理
 STRMFIX DEGRADED: patches rolled back, plugin inactive: unsupported server version 14.0.0.0 (from jellyfin; this build supports 13.x)
 STRMFIX DEGRADED: patches rolled back, plugin inactive: unsupported server version unknown (server assembly not found)
 STRMFIX DEGRADED: patches rolled back, plugin inactive: 0Harmony could not be loaded into a non-collectible context (not loaded)
+STRMFIX DEGRADED: patches rolled back, plugin inactive: FFProbeVideoInfo.GetMediaInfo could not be patched
 STRMFIX DEGRADED: patches rolled back, plugin inactive: ProbeProvider.FetchShortcutInfo could not be patched
 STRMFIX DEGRADED: patches rolled back, plugin inactive: BaseItem.GetVersionInfo could not be patched
 STRMFIX DEGRADED: patches rolled back, plugin inactive: <StartAsync 中抛出的异常信息>
@@ -85,6 +86,7 @@ STRMFIX DEGRADED: patches rolled back, plugin inactive: <StartAsync 中抛出的
 在这行之前通常还有一行更具体的 `STRMFIX FAILED:`，它才说明补丁为什么装不上：
 
 ```
+STRMFIX FAILED: FFProbeVideoInfo.GetMediaInfo: TargetMethod() returned null
 STRMFIX FAILED: ProbeProvider.FetchShortcutInfo: TargetMethod() returned null
 STRMFIX FAILED: BaseItem.GetVersionInfo: Harmony patched 0 methods
 ```
@@ -107,10 +109,11 @@ STRMFIX FAILED: BaseItem.GetVersionInfo: Harmony patched 0 methods
 
 | 日志里的目标 | 实际打的方法 |
 | --- | --- |
+| `FFProbeVideoInfo.GetMediaInfo` | `private Task<MediaSourceInfo> GetMediaInfo(Video video, CancellationToken cancellationToken)` |
 | `ProbeProvider.FetchShortcutInfo` | `private void FetchShortcutInfo(BaseItem item)` |
 | `BaseItem.GetVersionInfo` | `private MediaSourceInfo GetVersionInfo(bool, BaseItem, MediaSourceType, string)` |
 
-处置：抓对应的 Jellyfin 版本源码，确认这两个方法还在、签名没变；不在就说明这个 Jellyfin 版本超出了插件的支持范围，需要重新构建插件（改 `TargetMethod()`），而不是改配置。
+处置：抓对应的 Jellyfin 版本源码，确认这三个方法还在、签名没变；不在就说明这个 Jellyfin 版本超出了插件的支持范围，需要重新构建插件（改 `TargetMethod()`），而不是改配置。
 
 ### 3.4 `0Harmony could not be loaded ...`
 
@@ -140,14 +143,26 @@ STRMFIX FAILED: BaseItem.GetVersionInfo: Harmony patched 0 methods
 
 ### 4.2 这条条目不是 shortcut（最常见）
 
-Prefix 只在 `ProbeProvider.FetchVideoInfo` 的 `if (item.IsShortcut)` 分支里被调用。`Data.IsShortcut=false` 的条目**永远不会被补丁覆盖**。
+`ProbeProvider.FetchShortcutInfo` 的 Prefix 只在 `ProbeProvider.FetchVideoInfo` 的 `if (item.IsShortcut)` 分支里被调用，所以 `Data.IsShortcut=false` 的条目走不到它。从 v1.4 起这个缺口由 `FFProbeVideoInfo.GetMediaInfo` 的 Prefix 补上：`RepairStaleShortcutItems=true`（默认）时，它在探测前把 `.strm` 条目的 `IsShortcut` 就地补成 `true`，让条目拿到真实的分辨率、码率与时长，随后才进入 `FetchShortcutInfo`。
+
+**仍然覆盖不到的情况**（这些才是「永远不会被补丁覆盖」的）：
+
+- `RepairStaleShortcutItems=false`。此时回到 v1.3 的行为：只处理本来就带该标记的条目，陈旧的 `IsShortcut=false` 行原样透传。
+- 条目根本不是 `.strm`（`Path` 不以 `.strm` 结尾）。补丁只认 `.strm`，别的扩展名一律交回上游。
+- 首行被路径策略拒绝（见 4.3）。修复只负责补标记，不负责放行被拒的路径。
 
 典型来源：
 
-- 早期导入残留的「游离行」——`Type=Video`，但 `ParentId` / `TopParentId` 都是 `NULL`，不属于任何库。它们不进 `Recursive=true` 的库列表，元数据刷新时还会让 ffprobe 直接去探 `.strm` 文本，报 `ffprobe failed - streams and format are both null`。
+- 早期导入残留的「游离行」——`Type=Video`，但 `ParentId` / `TopParentId` 都是 `NULL`，不属于任何库。它们不进 `Recursive=true` 的库列表，元数据刷新时还会让 ffprobe 直接去探 `.strm` 文本，报 `ffprobe failed - streams and format are both null`。这类行的 `Path` 可能仍以 `.strm` 结尾，修复会补上标记，但因为没有所属库，条目本身不会出现在任何列表里——**这是库结构问题，不是插件缺陷**。
 - 手工往库里塞了 `.strm` 但没触发重新推导。
 
-处置：对这些条目做一次元数据刷新，让它重新推导 `IsShortcut`；不行就**从库里移除再重新扫描**。这是库结构问题，不是插件缺陷。
+处置：
+
+1. 先确认开关：`curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configuration" | jq .RepairStaleShortcutItems`，应为 `true`。配置页对应「修复旧库 additional parts」复选框。
+2. 确认条目 `Path` 以 `.strm` 结尾、且首行能通过路径策略（4.3）。
+3. 仍不生效就对该条目做一次元数据刷新；再不行**从库里移除再重新扫描**。
+
+> additional parts（CD1/CD2/CD3 这类同一影片的多个版本）是这条修复的主要受益者：它们以 `OwnerId` 挂在电影下、元数据刷新时只被**原地刷新**，而 `IsShortcut` 只在 `BaseVideoResolver.SetVideoType` 首次解析时赋值，所以迁移后它们会一直停在 `false`——表现就是「正片能播，CD2/CD3 播出来是 `.strm` 文本」。
 
 ### 4.3 首行被路径策略拒绝了
 
@@ -185,11 +200,11 @@ Prefix 有两个**故意透传**的早退分支：
 
 ### 4.5 配置里关了补丁
 
-`Enabled=false` 时两处补丁都装上了但全部透传——注意此时 `IsHealthy` **仍然是 `true`**（补丁确实装上了），所以健康检查看不出来。查当前生效值：
+`Enabled=false` 时三处补丁都装上了但全部透传——注意此时 `IsHealthy` **仍然是 `true`**（补丁确实装上了），所以健康检查看不出来。查当前生效值：
 
 ```bash
 curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configuration" \
-  | jq '{Enabled,VerboseLogging,AllowedPathPrefixes,ExtraAllowedExtensions,IsHealthy,HealthStatus}'
+  | jq '{Enabled,RepairStaleShortcutItems,VerboseLogging,AllowedPathPrefixes,ExtraAllowedExtensions,IsHealthy,HealthStatus}'
 ```
 
 ### 4.6 打开详细日志看每条判定
@@ -500,7 +515,7 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 | 1 | 插件是不是 `DEGRADED` | 日志 `STRMFIX DEGRADED` | [§3](#3-strmfix-degraded补丁全部回滚) |
 | 2 | `IsHealthy` | 接口 `"IsHealthy": false` | 同上 |
 | 3 | `Enabled` | 接口 `"Enabled": false` | 改回 `true` + 重启 |
-| 4 | 条目是不是 shortcut | 属于"游离行"（`ParentId`/`TopParentId` 为 `NULL`）则永远不覆盖 | 刷新元数据 / 移除重扫，见 [§4.2](#42-这条条目不是-shortcut最常见) |
+| 4 | 条目是不是 shortcut | `Data.IsShortcut=false` 且 `RepairStaleShortcutItems=false`；或 `Path` 不以 `.strm` 结尾；或是"游离行"（`ParentId`/`TopParentId` 为 `NULL`） | 见 [§4.2](#42-这条条目不是-shortcut最常见)；CD2/CD3 这类 additional parts 见 [§9.5](#95-additional-partscd2cd3播出来是-strm-文本) |
 | 5 | 首行是否被拒 | 日志 `STRMFIX: rejected ...` | 按原因改，见 [§4.3](#43-首行被路径策略拒绝了) |
 | 6 | 目标文件在不在 | `ls -l <真实路径>` | 悬空 `.strm`：补文件，或修 `.strm`。若日志是 `symbolic link: unresolvable symbolic link`，说明 `.strm` 指向的链接本身悬空——修链接目标，补文件没用 |
 | 7 | 目标文件权限 | `sudo -u jellyfin stat -c%s <真实路径>` | 给 jellyfin 读权限（目录 `x`、文件 `r`） |
@@ -517,7 +532,7 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 
 真正生效的是 `PlaybackInfo` 自己——它走 `BaseItem.GetVersionInfo` 的**实时计算**路径，被 Postfix 改写后直接返回正确值，**不需要预刷新**。
 
-（元数据刷新只对一件事有用：让 `IsShortcut` 重新推导，见 4.2 / 9.2 第 4 条。）
+（元数据刷新只对一件事有用：让 `IsShortcut` 重新推导，见 4.2 / 9.2 第 4 条。从 v1.4 起，`.strm` 条目的陈旧 `IsShortcut` 也会被 `FFProbeVideoInfo.GetMediaInfo` 的 Prefix 在探测前就地补上，所以多数情况下连这一步都不需要。）
 
 ### 9.4 `MediaStreams` 为空 / `ffprobe failed`
 
@@ -525,6 +540,37 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 
 - `MediaStreams` 为空受上游 `EnableRemoteContentProbe` 闸门约束，**不影响** `Protocol` / `Path` / `Container` / `Size`，也不影响 DirectPlay（客户端自己解码）。
 - `ffprobe failed - streams and format are both null` 主要来自 §4.2 的游离行——它们不是 shortcut，补丁覆盖不到。
+
+### 9.5 additional parts（CD2/CD3）播出来是 `.strm` 文本
+
+**症状**：同一部影片的正片能正常 DirectPlay，但 CD2 / CD3（Jellyfin 里的 "additional parts"）点开播放的是几行文本；`PlaybackInfo` 对它们返回 `Container=strm`、`MediaStreams` 为空、`Size` 只有几十字节。
+
+**根因**：`IsShortcut` 只在 `BaseVideoResolver.SetVideoType` **首次**解析条目时赋值。additional parts 以 `OwnerId` 挂在电影下，元数据刷新走的是 `Video.RefreshMetadataForOwnedVideo`，对**已存在**的行只做原地刷新，不会再跑一次 `SetVideoType`。所以库迁移之后这些行的 `IsShortcut` 会一直停在 `false`——`ProbeProvider.FetchShortcutInfo` 的 Prefix 挂在 `if (item.IsShortcut)` 分支里，根本进不去。
+
+**怎么确认补丁生效**（按顺序）：
+
+```bash
+BASE=http://127.0.0.1:8096
+AUTH="Authorization: MediaBrowser Token=\"$TOKEN\""
+GUID='9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6'
+
+# 1) 三处补丁都装上了（应恰好三行 STRMFIX patched:）
+LOG=$(ls -t /var/log/jellyfin/jellyfin*.log | head -1)
+grep -F 'STRMFIX patched:' "$LOG" | tail -3
+
+# 2) 修复开关是开的（默认 true）
+curl -s -H "$AUTH" "$BASE/Plugins/$GUID/Configuration" | jq .RepairStaleShortcutItems
+
+# 3) 直接查 CD2 那一条（列表接口读的是 DB 缓存，不能用）
+curl -s -H "$AUTH" "$BASE/Items/<CD2 的 item id>/PlaybackInfo" \
+  | jq '.MediaSources[0] | {Protocol, VideoType, Container, Size, Path}'
+```
+
+期望：`RepairStaleShortcutItems=true`；`grep` 出 `FFProbeVideoInfo.GetMediaInfo` / `ProbeProvider.FetchShortcutInfo` / `BaseItem.GetVersionInfo` 三行；CD2 的 `Protocol=File`、`VideoType=VideoFile`、`Container` 是真实容器（如 `mp4`）、`Size` 等于 `stat -c%s` 的真实文件大小。
+
+若 `RepairStaleShortcutItems=false`，把开关打开后**不需要重启**——补丁每次探测都重新读 `Plugin.Instance.Configuration`，改完直接再放一次 CD2 即可。仍不行按 [§4.2](#42-这条条目不是-shortcut最常见) 的三条排除。
+
+> 打开详细日志后，修复成功的行会先打一条 `STRMFIX stale shortcut repaired: <strm 文件> -> <本地绝对路径>`，随后才是 `STRMFIX shortcut: ...`——这条是判断"修复到底有没有跑到这条上"最直接的证据。若首行被策略拒绝，则改打 `STRMFIX: stale .strm row rejected: <strm 文件>: <原因>: <值>`，按 [§4.3](#43-首行被路径策略拒绝了) 处置。
 
 ---
 
@@ -609,22 +655,23 @@ curl -s -H "$AUTH" "$BASE/Items/<完整GUID>/PlaybackInfo" \
 
 ### 12.1 为什么
 
-本插件装的是两处 Harmony 补丁，目标是上游的**私有实现方法**：
+本插件装的是三处 Harmony 补丁，目标是上游的**私有实现方法**：
 
 | 补丁 | 目标方法 | 作用 |
 | --- | --- | --- |
+| Prefix | `FFProbeVideoInfo.GetMediaInfo(Video, CancellationToken)` | 探测前把 `.strm` 条目的 `IsShortcut` 补成 `true`（受 `RepairStaleShortcutItems` 控制），修陈旧行 |
 | Prefix | `ProbeProvider.FetchShortcutInfo(BaseItem)` | 在判断「是不是远程 URL」之前接管，把本地绝对路径的首行接成 `ShortcutPath` |
 | Postfix | `BaseItem.GetVersionInfo(...)` | 把 `MediaSources` 从 `strm` 改写成本地文件的真实容器/大小/路径 |
 
-任何同类的 strm 补丁插件（把 `.strm` 首行接成本地路径、并让 DirectPlay 成立）都必须补在**同一对方法**上——上游没有第二个可下手的点。于是：
+任何同类的 strm 补丁插件（把 `.strm` 首行接成本地路径、并让 DirectPlay 成立）都必须补在**同一组方法**上——上游没有别的可下手的点。于是：
 
-- **顺序不确定。** Harmony 的补丁链按安装顺序执行，而安装顺序取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各插件 `StartAsync` 的完成时序，都不是稳定契约。两个 Prefix 里只要有一个先返回 `false`（短路），后面的就不执行；谁先谁后决定了**哪一份实现生效**。
+- **顺序不确定。** Harmony 的补丁链按安装顺序执行，而安装顺序取决于插件目录扫描顺序、`meta.json` 的 `targetAbi`、以及各插件 `StartAsync` 的完成时序，都不是稳定契约。多个 Prefix 里只要有一个先返回 `false`（短路），后面的就不执行；谁先谁后决定了**哪一份实现生效**。
 - **症状是「一半好一半坏」。** 表现为部分条目 `PlaybackInfo` 正常、部分仍返回 `Container=strm`，而且**换个时间重启可能换成另一批**。这类「不稳定」最容易被误判成「某些 `.strm` 文件写错了」。
 - **`UnpatchAll` 只撤自己那一份。** 两个插件各自在 `StartAsync` 里 `UnpatchAll`，互不知情。卸载/禁用其中一个后，另一个的补丁链可能停在「以为还装着」的状态，只有**重启**才恢复。
 
 ### 12.2 实例：JellySTRMprobe
 
-`JellySTRMprobe`（`JellySTRMprobe_1.2.0.0`）是同一作者早期的探针实现，补的正是这对方法。生产环境的插件目录下它**仍然存在**，处于 `Disabled` 状态。
+`JellySTRMprobe`（`JellySTRMprobe_1.2.0.0`）是同一作者早期的探针实现，补的正是这组方法。生产环境的插件目录下它**仍然存在**，处于 `Disabled` 状态。
 
 `Disabled` 不等于「不影响」：
 

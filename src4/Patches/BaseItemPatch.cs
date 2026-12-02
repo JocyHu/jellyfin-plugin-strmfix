@@ -63,7 +63,7 @@ internal static class BaseItemPatch
                 return;
             }
 
-            if (__result is null || item is not Video video || !video.IsShortcut)
+            if (__result is null || item is not Video video)
             {
                 return;
             }
@@ -71,6 +71,26 @@ internal static class BaseItemPatch
             var shortcutPath = video.ShortcutPath;
             if (string.IsNullOrWhiteSpace(shortcutPath))
             {
+                // Fallback for a stale row whose IsShortcut never got repaired: ProbeProvider's prefix
+                // is the primary fix, but a refresh path that skips FetchVideoInfo (or a plugin that
+                // ran before this one) can still hand us a .strm item with the flag unset. Reading the
+                // file once more here keeps the .strm text from being published as a media source,
+                // which is the one outcome this plugin must never allow.
+                if (!video.IsShortcut && IsStrmPath(video.Path))
+                {
+                    shortcutPath = StrmLine.ReadFirstUsableLine(video.Path);
+                }
+
+                if (string.IsNullOrWhiteSpace(shortcutPath))
+                {
+                    return;
+                }
+            }
+            else if (!video.IsShortcut)
+            {
+                // A stale ShortcutPath on an item that stock Jellyfin considers "not a shortcut": it
+                // is never consumed by the original method, so it cannot be published from here
+                // either. Leave it alone.
                 return;
             }
 
@@ -160,5 +180,16 @@ internal static class BaseItemPatch
         {
             Plugin.Log.LogError(ex, "STRMFIX FAILED: BaseItem.GetVersionInfo: {Message}", ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Returns whether a path names a .strm file.
+    /// </summary>
+    /// <param name="path">Item path, possibly null.</param>
+    /// <returns><see langword="true"/> for a .strm path.</returns>
+    private static bool IsStrmPath(string? path)
+    {
+        return !string.IsNullOrWhiteSpace(path)
+            && path.EndsWith(".strm", StringComparison.OrdinalIgnoreCase);
     }
 }

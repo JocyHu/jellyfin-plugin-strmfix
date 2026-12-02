@@ -51,7 +51,7 @@ otherwise from the repository's `jfbin/`.
 
 | Project | Purpose |
 | --- | --- |
-| `tests/unit/rt.csproj` | Runtime assertions on both patches: prefix/postfix verdicts, extension whitelist, remote and missing-target negatives, `.strm` left byte-identical. |
+| `tests/unit/rt.csproj` | Runtime assertions on all three patches: prefix/postfix verdicts, stale-row repair, extension whitelist, remote and missing-target negatives, `.strm` left byte-identical. |
 | `tests/e2e/e2e.csproj` | Loads the built plugin through a `PluginLoadContext` the way the server does. |
 | `tests/load/load3.csproj` | Plugin-load test driven by a `PLUGIN_DIR` environment variable. |
 | `tests/load-prod/load4.csproj` | Replicates the production `PluginManager` whitelist loading plus DI activation of the hosted service. |

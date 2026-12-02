@@ -551,7 +551,7 @@ internal static class PathPolicy
     }
 
     /// <summary>
-    /// Single decision point used by both patches: classifies a raw .strm line.
+    /// Single decision point used by all patches: classifies a raw .strm line.
     /// </summary>
     /// <param name="candidate">First usable line of the .strm file.</param>
     /// <param name="resolvedPath">Normalized absolute path, only set for <see cref="Verdict.LocalFile"/>.</param>

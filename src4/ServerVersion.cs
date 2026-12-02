@@ -10,7 +10,7 @@ namespace StrmLocalPathFix;
 /// <remarks>
 /// <para>
 /// <c>meta.json</c>'s <c>targetAbi</c> is a <b>minimum</b> version, not a range: Jellyfin loads the
-/// plugin on every newer server too. The two patched methods are private implementation details, so
+/// plugin on every newer server too. The patched methods are private implementation details, so
 /// a future release can rename or change them and <c>TargetMethod()</c> would silently return null.
 /// The plugin therefore refuses to patch anything that is not a 13.x server - doing nothing is safe,
 /// a half-applied patch is not.

@@ -49,7 +49,28 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public string[] ExtraAllowedExtensions { get; set; } = Array.Empty<string>();
 
     /// <summary>
-    /// Gets a value indicating whether both Harmony patches are installed and the running server
+    /// Gets or sets a value indicating whether stale <c>IsShortcut == false</c> rows for .strm files are
+    /// repaired while they are being probed.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Jellyfin 13 only sets <c>IsShortcut</c> while an item is first resolved, so a row that entered the
+    /// database without it (a library migrated from an older server, or an additional part such as
+    /// CD2/CD3 that is only ever refreshed in place) keeps the flag unset forever. Such a row is never
+    /// treated as a shortcut: its .strm text is handed to the client instead of the target file, and the
+    /// item has no media streams, no run time and no size. This switch enables the repair that runs
+    /// before the media probe.
+    /// </para>
+    /// <para>
+    /// On by default because a stale row is never playable without it, and the repair can only ever
+    /// turn a row into the item its own .strm file already describes. Turning it off restores the
+    /// previous behaviour exactly: the plugin then only fixes rows that already carry the flag.
+    /// </para>
+    /// </remarks>
+    public bool RepairStaleShortcutItems { get; set; } = true;
+
+    /// <summary>
+    /// Gets a value indicating whether every Harmony patch is installed and the running server
     /// version is supported. Exposed for operational checks; not persisted.
     /// </summary>
     [XmlIgnore]

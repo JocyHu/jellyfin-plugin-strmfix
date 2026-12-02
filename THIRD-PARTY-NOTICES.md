@@ -11,7 +11,7 @@
 | --- | --- |
 | 组件 | Lib.Harmony |
 | 版本 | 2.4.3 |
-| 用途 | 运行时方法补丁（`ProbeProvider.FetchShortcutInfo` Prefix、`BaseItem.GetVersionInfo` Postfix） |
+| 用途 | 运行时方法补丁（`FFProbeVideoInfo.GetMediaInfo` Prefix、`ProbeProvider.FetchShortcutInfo` Prefix、`BaseItem.GetVersionInfo` Postfix） |
 | 分发形式 | 以 `0Harmony.dll` 随安装包一起分发，与 `StrmLocalPathFix.dll` 同目录 |
 | 许可证 | MIT |
 | 版权 | Copyright (c) 2017 Andreas Pardeike |

@@ -20,7 +20,7 @@ namespace StrmLocalPathFix;
 public static class PluginHealth
 {
     /// <summary>
-    /// Gets a value indicating whether both patches are installed and the server version is supported.
+    /// Gets a value indicating whether every patch is installed and the server version is supported.
     /// </summary>
     public static bool IsHealthy { get; private set; }
 

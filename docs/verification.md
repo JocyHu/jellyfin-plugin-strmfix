@@ -37,29 +37,31 @@ curl -s -o /dev/null -w '%{http_code}\n' -H "$AUTH" "$BASE/System/Info"
 
 ---
 
-## 1. 日志三行（最快、最直接）
+## 1. 日志六行（最快、最直接）
 
 ```bash
 LOG=$(ls -t /var/log/jellyfin/jellyfin*.log | head -1)   # 容器部署是 /config/log/log_*.log
 grep -F 'STRMFIX' "$LOG" | tail -20
 ```
 
-一次成功的启动，`STRMFIX` 相关输出应当是这 5 行（顺序固定）：
+一次成功的启动，`STRMFIX` 相关输出应当是这 6 行（顺序固定）：
 
 ```
 [INF] STRMFIX server version: 13.0.0.0 (jellyfin)
 [INF] STRMFIX bootstrap: 0Harmony loaded in a non-collectible context
+[INF] STRMFIX patched: FFProbeVideoInfo.GetMediaInfo
 [INF] STRMFIX patched: ProbeProvider.FetchShortcutInfo
 [INF] STRMFIX patched: BaseItem.GetVersionInfo
 [INF] STRMFIX ACTIVE: active: both patches installed
 ```
 
-三行关键断言的判据：
+四行关键断言的判据：
 
 | 断言 | 期望 | 不满足时 |
 | --- | --- | --- |
 | `STRMFIX server version:` | 出现，且版本以 `13.` 开头 | 主版本不是 13 → 插件拒绝打补丁，见 [troubleshooting.md §3.2](troubleshooting.md#32-版本闸门拒绝) |
 | `STRMFIX bootstrap:` | 后面紧跟 `0Harmony loaded in a non-collectible context` | 出现 `collectible context` 或 `not loaded` → [troubleshooting.md §6](troubleshooting.md#6-0harmony-未加载collectible-加载上下文) |
+| `STRMFIX patched:` | 恰好三行，分别以 `FFProbeVideoInfo.GetMediaInfo` / `ProbeProvider.FetchShortcutInfo` / `BaseItem.GetVersionInfo` 结尾 | 少于三行 → [troubleshooting.md §3](troubleshooting.md#3-strmfix-degraded补丁全部回滚) |
 | `STRMFIX ACTIVE:` | 存在，且 `active: both patches installed` | 出现 `STRMFIX DEGRADED:` → [troubleshooting.md §3](troubleshooting.md#3-strmfix-degraded补丁全部回滚) |
 
 用 systemd 的话等价：
@@ -108,7 +110,7 @@ StrmLocalPathFix 1.3.1.0 Active
 
 ```bash
 curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configuration" \
-  | jq '{Enabled, VerboseLogging, AllowedPathPrefixes, ExtraAllowedExtensions, IsHealthy, HealthStatus}'
+  | jq '{Enabled, RepairStaleShortcutItems, VerboseLogging, AllowedPathPrefixes, ExtraAllowedExtensions, IsHealthy, HealthStatus}'
 ```
 
 健康时的期望输出：
@@ -116,6 +118,7 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 ```json
 {
   "Enabled": true,
+  "RepairStaleShortcutItems": true,
   "VerboseLogging": false,
   "AllowedPathPrefixes": [],
   "ExtraAllowedExtensions": [],
@@ -128,9 +131,10 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 
 | 字段 | 期望 | 说明 |
 | --- | --- | --- |
-| `IsHealthy` | `true` | 两处补丁都装上了 |
-| `HealthStatus` | `"active: both patches installed"` | 与 `STRMFIX ACTIVE:` 日志行同源 |
+| `IsHealthy` | `true` | 全部补丁都装上了 |
+| `HealthStatus` | `"active: both patches installed"` | 与 `STRMFIX ACTIVE:` 日志行同源（字面量刻意保留，不随补丁数变化） |
 | `Enabled` | `true` | `false` 时补丁装上但全部透传，**`IsHealthy` 依然是 `true`** |
+| `RepairStaleShortcutItems` | `true` | 关闭后不再修复陈旧 `IsShortcut=false` 的 `.strm` 行（CD2/CD3 播不了的根因），见 [troubleshooting.md §9.5](troubleshooting.md#95-additional-partscd2cd3播出来是-strm-文本) |
 | `AllowedPathPrefixes` | 按你的策略 | **空数组 = 允许任意本地路径**，不是"禁止"；填 `/` 表示全盘根，也是"任意"，与空数组等价 |
 
 `IsHealthy` / `HealthStatus` 是只读运行时状态（`[XmlIgnore]`），不会被写进配置文件，也不能通过 API 改。它们由服务端计算，是除日志之外**最可靠的补丁状态来源**。
@@ -332,6 +336,7 @@ chk() { if [ "$2" = "$3" ]; then echo "OK   $1 = $2"; else echo "FAIL $1: 期望
 J=$(curl -s -H "$AUTH" "$BASE/Plugins/$GUID/Configuration")
 chk IsHealthy "$(echo "$J" | jq -r .IsHealthy)" true
 chk HealthStatus "$(echo "$J" | jq -r .HealthStatus)" "active: both patches installed"
+chk RepairStaleShortcutItems "$(echo "$J" | jq -r .RepairStaleShortcutItems)" true
 
 # 2) 单条 PlaybackInfo
 P=$(curl -s -H "$AUTH" "$BASE/Items/$ITEM/PlaybackInfo")

@@ -9,7 +9,7 @@ using StrmLocalPathFix.Patches;
 namespace StrmLocalPathFix;
 
 /// <summary>
-/// Applies the Harmony patches atomically: either both are installed, or neither is.
+/// Applies the Harmony patches atomically: either every one is installed, or none is.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -39,7 +39,7 @@ internal static class StrmFixPatcher
     private static Harmony? _harmony;
 
     /// <summary>
-    /// Installs both patches or none. Never throws.
+    /// Installs every patch or none. Never throws.
     /// </summary>
     /// <param name="log">Logger to use.</param>
     /// <remarks>
@@ -74,8 +74,15 @@ internal static class StrmFixPatcher
             return;
         }
 
-        // Order matters: ProbeProviderPatch fills ShortcutPath, BaseItemPatch consumes it. If the
-        // consumer cannot be installed, the producer must not stay installed either.
+        // Order matters: StaleShortcutRepairPatch repairs the stale IsShortcut flag that the other two
+        // depend on, ProbeProviderPatch fills ShortcutPath, BaseItemPatch consumes it. If a later
+        // consumer cannot be installed, every earlier producer must be rolled back too.
+        if (!PatchOne(_harmony, typeof(StaleShortcutRepairPatch), log))
+        {
+            Degrade(log, "patches rolled back, plugin inactive: FFProbeVideoInfo.GetMediaInfo could not be patched", null);
+            return;
+        }
+
         if (!PatchOne(_harmony, typeof(ProbeProviderPatch), log))
         {
             Degrade(log, "patches rolled back, plugin inactive: ProbeProvider.FetchShortcutInfo could not be patched", null);
@@ -88,6 +95,9 @@ internal static class StrmFixPatcher
             return;
         }
 
+        // Wording kept as-is on purpose: README, docs/deploy.md, docs/verification.md and
+        // docs/troubleshooting.md quote this literal in their verification steps. It reads as a
+        // legacy label rather than a count - the patch count lives in the STRMFIX patched: lines.
         const string Status = "active: both patches installed";
         PluginHealth.Set(Status, true);
         log.LogInformation("STRMFIX ACTIVE: {Status}", Status);
@@ -141,19 +151,20 @@ internal static class StrmFixPatcher
 
         try
         {
-            // Resolve the target first: this turns a missing/renamed method into the single
+            // Resolve the targets first: this turns a missing/renamed method into the single
             // actionable "STRMFIX FAILED" line instead of an opaque HarmonyException.
-            var target = patchType
-                .GetMethod("TargetMethod", BindingFlags.Public | BindingFlags.Static)
-                ?.Invoke(null, null) as MethodBase;
-
-            if (target is null)
+            //
+            // A patch class declares either TargetMethod() (one method) or TargetMethods() (a
+            // sequence). Both forms are supported so a patch can widen its coverage later without
+            // touching this method.
+            var targets = ResolveTargets(patchType);
+            if (targets.Count == 0)
             {
-                log.LogError("STRMFIX FAILED: {Target}: TargetMethod() returned null", label);
+                log.LogError("STRMFIX FAILED: {Target}: TargetMethod()/TargetMethods() returned nothing", label);
                 return false;
             }
 
-            if (IsAlreadyPatched(harmony, target))
+            if (targets.All(target => IsAlreadyPatched(harmony, target)))
             {
                 log.LogInformation("STRMFIX patched: {Target} (already present)", label);
                 return true;
@@ -176,8 +187,35 @@ internal static class StrmFixPatcher
         }
     }
 
+    /// <summary>
+    /// Resolves the methods a patch class declares.
+    /// </summary>
+    /// <param name="patchType">Patch class to inspect.</param>
+    /// <returns>Every declared target; empty when the class declares none.</returns>
+    private static List<MethodBase> ResolveTargets(Type patchType)
+    {
+        const BindingFlags Flags = BindingFlags.Public | BindingFlags.Static;
+
+        if (patchType.GetMethod("TargetMethod", Flags)?.Invoke(null, null) is MethodBase single)
+        {
+            return new List<MethodBase> { single };
+        }
+
+        if (patchType.GetMethod("TargetMethods", Flags)?.Invoke(null, null) is IEnumerable<MethodBase> many)
+        {
+            return many.Where(m => m is not null).ToList();
+        }
+
+        return new List<MethodBase>();
+    }
+
     private static string Label(Type patchType)
     {
+        if (patchType == typeof(StaleShortcutRepairPatch))
+        {
+            return "FFProbeVideoInfo.GetMediaInfo";
+        }
+
         if (patchType == typeof(ProbeProviderPatch))
         {
             return "ProbeProvider.FetchShortcutInfo";
