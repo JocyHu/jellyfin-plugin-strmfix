@@ -17,24 +17,39 @@
             exempted forever. That exemption is gone.
       P2-C  the `^out` exclusion was applied to the file name too, so output/, outreach/ and
             outline.md were skipped. Exclusion is now a whole-directory-name match.
+      N-1   the git-command exemption accepted any 32 characters after the subcommand, so an
+            assignment hidden behind one ("git log db_password = <hex>") was exempted. The window
+            now admits only option tokens and ref arguments, never a bare assignment.
 
 .PARAMETER KeepArtifacts
     Leave the temp roots in place for inspection instead of deleting them.
+
+.PARAMETER Scanner
+    Scanner under test. Defaults to check-privacy.ps1 next to this file. Point it at an exported
+    older revision to confirm a regression case actually catches the defect it documents:
+
+        git show <rev>:tools/check-privacy.ps1 > $env:TEMP\old-check-privacy.ps1
+        .\tools\test-check-privacy.ps1 -Scanner $env:TEMP\old-check-privacy.ps1
+
+    The N-1 case must fail against the pre-fix scanner and pass against the current one; a case
+    that passes on both proves nothing.
 
 .EXAMPLE
     .\tools\test-check-privacy.ps1
 #>
 [CmdletBinding()]
 param(
-    [switch] $KeepArtifacts
+    [switch] $KeepArtifacts,
+    [string] $Scanner
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$scanner = Join-Path $PSScriptRoot 'check-privacy.ps1'
+if (-not $Scanner) { $Scanner = Join-Path $PSScriptRoot 'check-privacy.ps1' }
+$scanner = $Scanner
 if (-not (Test-Path -LiteralPath $scanner)) {
-    throw "scanner not found next to the tests: $scanner"
+    throw "scanner not found: $scanner"
 }
 
 # A token shaped like a real secret: 40 hex characters, i.e. also a valid git SHA-1. Every fixture
@@ -255,6 +270,48 @@ try {
         Add-Fixture $root "$dir/leak.txt" "db_password = $Token"
     }
     Test-Case -Name 'out/ bin/ obj/ directories stay excluded' -Root $root -ExpectedExit 0
+
+    # -----------------------------------------------------------------------------------------
+    Write-Host 'N-1: the git-command window never admits an assignment'
+    # -----------------------------------------------------------------------------------------
+
+    # The defect: any 32 characters after the subcommand were accepted, so an assignment fitted in
+    # the window and the line was exempted. Every shape here has to be reported, and each one hides
+    # the value behind a different spelling of "git <sub> ... = <hex>".
+    $root = New-ScanRoot 'n1-git-assign'
+    $roots.Add($root)
+    Add-Fixture $root 'leak_git_log_assign.txt' "git log db_password = $Token"
+    Add-Fixture $root 'leak_git_show_assign.txt' "git show x = $Token"
+    Add-Fixture $root 'leak_git_revlist_assign.txt' "git rev-list db_password=$Token"
+    Add-Fixture $root 'leak_git_opt_assign.txt' "git log --pretty= = $Token"
+    Add-Fixture $root 'leak_git_author_assign.txt' "git log --author=admin secret_key = $Token"
+    Test-Case -Name 'git subcommand followed by an assignment is reported' -Root $root `
+        -ExpectedExit 1 `
+        -ExpectedMentions @(
+            'leak_git_log_assign.txt'
+            'leak_git_show_assign.txt'
+            'leak_git_revlist_assign.txt'
+            'leak_git_opt_assign.txt'
+            'leak_git_author_assign.txt'
+        )
+
+    # The other half of the rule: a genuine git invocation still binds its value and stays exempt,
+    # including option forms. Tightening the window must not turn normal usage into a hit.
+    $root = New-ScanRoot 'n1-git-benign'
+    $roots.Add($root)
+    Add-Fixture $root 'ok_git_plain.txt' "revision: git rev-parse $Token"
+    Add-Fixture $root 'ok_git_verify.txt' "git rev-parse --verify $Token"
+    Add-Fixture $root 'ok_git_log_one.txt' "git log -1 $Token"
+    Add-Fixture $root 'ok_git_catfile.txt' "git cat-file -p $Token"
+    Add-Fixture $root 'ok_git_format.txt' "git log --format=%H $Token"
+    Add-Fixture $root 'ok_git_revlist.txt' "git rev-list --all --objects $Token"
+    Add-Fixture $root 'ok_git_show.txt' "git show --stat $Token"
+    Add-Fixture $root 'ok_sha256.txt' "sha256: $Token"
+    Add-Fixture $root 'ok_md5.txt' "md5 = $Token"
+    Add-Fixture $root 'ok_etag.txt' "etag: $Token"
+    Add-Fixture $root 'ok_suffix.txt' "$Token (sha256)"
+    Test-Case -Name 'git rev-parse/rev-parse --verify/log -1 and digest shapes stay exempt' -Root $root `
+        -ExpectedExit 0
 }
 finally {
     if ($KeepArtifacts) {

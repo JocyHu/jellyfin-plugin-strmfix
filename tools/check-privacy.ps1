@@ -256,9 +256,18 @@ $FullHexContextWindow = 40
 # anywhere on the line was enough to whitelist a real secret. A bare algorithm name is likewise not
 # enough: "sha <hex>" is exactly the shape of a leaked digest and has to fail. Only a name *bound to
 # the value* by an assignment is a declaration.
+#
+# The git form is the opposite rule: the command *binds* the value, so no assignment may appear
+# between them. The window used to be "any 32 characters after the subcommand", which also admitted
+# an assignment: "git log db_password = <hex>" was exempted because the gap was merely short, and a
+# real secret written after a git command is still a real secret. The window is now built from what
+# a git invocation may actually contain - option tokens (--verify, -1, --format=%H) and ref
+# arguments - and an "=" is allowed only inside a --opt=value pair, where it belongs to the option.
+# A bare assignment therefore cannot sit between the subcommand and the value, while
+# "git rev-parse --verify <hex>" and "git log -1 <hex>" stay exempt.
 $FullHexContextExempt = @(
     '(?i)\b(?:md5|sha-?1|sha-?256|sha-?384|sha-?512|blake2b?|crc-?32|etag|checksum|digest)\)?\s*[:=]\s*$'
-    '(?i)\bgit\s+(?:show|log|rev-parse|cat-file|rev-list)\b[^\r\n]{0,32}$'
+    '(?i)\bgit\s+(?:show|log|rev-parse|cat-file|rev-list)\b(?:\s+(?:--(?:[\w./%~^@:-]+(?:=[\w./%~^@:-]+)?)?|-[0-9a-zA-Z][\w./%~^@:-]*|[0-9a-f]{7,40}))*\s+$'
 )
 
 # The same declaration written after the value, and only in the parenthesised form: "<hex> (sha256)".
