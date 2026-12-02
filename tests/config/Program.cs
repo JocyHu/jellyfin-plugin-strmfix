@@ -54,6 +54,8 @@ internal static class Program
         Check("serializes ExtraAllowedExtensions element", Regex.IsMatch(xml, @"<ExtraAllowedExtensions\s*/?>"), true);
         Check("does not serialize IsHealthy", xml.Contains("IsHealthy"), false);
         Check("does not serialize HealthStatus", xml.Contains("HealthStatus"), false);
+        Check("serializes RequireExistingTarget element", Regex.IsMatch(xml, @"<RequireExistingTarget\s*/?>"), true);
+        Check("RequireExistingTarget defaults to false", Read(fresh, "RequireExistingTarget"), false);
 
         // 2. Round-trip keeps the value.
         using (var reader = new StringReader(xml))
@@ -81,12 +83,17 @@ internal static class Program
             Check("legacy xml: prefix array not null", value is not null, true);
             Check("legacy xml: empty means unrestricted", ((Array)value!).Length, 0);
             Check("legacy xml: extensions default empty", ((Array)Read(legacy, "ExtraAllowedExtensions")!).Length, 0);
+
+            // A config file written before v1.5.0.0 has no RequireExistingTarget element. The
+            // property default (false) must apply, or an upgrade would silently restore the gate.
+            Check("legacy xml: RequireExistingTarget defaults to false", Read(legacy, "RequireExistingTarget"), false);
         }
 
         // 4. A custom two-prefix configuration must survive a save/load cycle.
         var custom = Activator.CreateInstance(configType)!;
         Set(custom, "AllowedPathPrefixes", new[] { "/mnt/media", "/media/library" });
         Set(custom, "ExtraAllowedExtensions", new[] { "qsv", ".m2ts" });
+        Set(custom, "RequireExistingTarget", true);
         string customXml;
         using (var writer = new StringWriter())
         {
@@ -104,6 +111,7 @@ internal static class Program
             var extras = (Array)Read(restored, "ExtraAllowedExtensions")!;
             Check("custom: extra suffix count", extras.Length, 2);
             Check("custom: extra suffix value", extras.GetValue(0), "qsv");
+            Check("custom: RequireExistingTarget round-trips", Read(restored, "RequireExistingTarget"), true);
         }
 
         Console.WriteLine(_failures == 0 ? "CONFIG: PASS" : $"CONFIG: FAILED ({_failures})");

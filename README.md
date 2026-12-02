@@ -73,6 +73,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 | **运行状态** | 只读。绿色「正常」表示全部补丁都装上了；红色「未生效」时右侧给出具体原因（版本不支持、`0Harmony.dll` 缺失、上游签名变动等）。这两个值由服务端计算，页面上改不了，也不会被写回配置文件。 |
 | **启用补丁** | 对应 `Enabled`。关闭后全部补丁透传，行为完全等同于原生 Jellyfin。 |
 | **修复旧库 additional parts** | 对应 `RepairStaleShortcutItems`，默认开启。修复迁移后 `IsShortcut` 停在 `false` 的 `.strm` 条目（典型是 CD2/CD3 等 additional parts，播放到的是 `.strm` 文本而不是视频）。关闭后回到旧行为：只处理本来就带该标记的条目。 |
+| **要求目标文件已存在** | 对应 `RequireExistingTarget`，**默认关闭**。关闭时只要路径通过安全检查就直接发布，不等目标文件出现；开启则恢复 1.4.0.0 及更早版本的旧行为（目标不存在就不发布，条目退回 `.strm`）。详见下一节。 |
 | **详细日志** | 对应 `VerboseLogging`。开启后逐条打印被接受的路径映射，排障用。 |
 | **允许的本地路径前缀** | 对应 `AllowedPathPrefixes`，一行一个目录。**留空表示允许任意本地路径**（此时唯一的范围约束是扩展名白名单）。 |
 | **额外允许的扩展名** | 对应 `ExtraAllowedExtensions`，一行一个，不含点，`m2ts` / `.m2ts` / `*.m2ts` 等价。 |
@@ -95,6 +96,7 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
   <VerboseLogging>false</VerboseLogging>
   <AllowedPathPrefixes />
   <ExtraAllowedExtensions />
+  <RequireExistingTarget>false</RequireExistingTarget>
 </PluginConfiguration>
 ```
 
@@ -105,11 +107,20 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
 | `VerboseLogging` | `false` | 逐条打印被接受的映射，排障用，平时关闭。 |
 | `AllowedPathPrefixes` | 空（不限制目录） | **可选的收窄手段**。留空表示允许任意本地路径；填了则只接受这些目录树下的目标，每个前缀一个 `<string>` 元素。按目录边界匹配（`/mnt/media` 不匹配 `/mnt/mediaevil`）；先 `Path.GetFullPath()` 规范化（解析 `..`）再比对前缀。填 `/` 表示全盘根（等价于不限制）；空白项会被丢弃并打 Warning，不会把范围闸悄悄关掉。 |
 | `ExtraAllowedExtensions` | 空 | 追加媒体扩展名，大小写不敏感，`m2ts` / `.m2ts` / `*.m2ts` 三种写法等价。内置白名单见下。 |
+| `RequireExistingTarget` | `false` | 是否要求目标文件此刻**已存在**。默认 `false`：只要路径通过安全检查就发布，`Size` 拿得到就填、拿不到就保持上游原值。设为 `true` 恢复 1.4.0.0 及更早版本的旧行为——目标不存在就不发布，条目退回 `.strm`。**这不是安全开关**：扩展名白名单、`AllowedPathPrefixes`、符号链接解析在任何取值下都照常生效。 |
 
 内置媒体扩展名白名单（第 6 道闸，始终生效）：
 
 - 视频：`mp4` `mkv` `ts` `m2ts` `mpg` `mpeg` `avi` `wmv` `mov` `flv` `webm` `m4v` `rmvb` `rm` `3gp` `ogv` `asf` `vob` `iso`
 - 音频：`mp3` `flac` `aac` `m4a` `ogg` `wav` `opus` `wma`
+
+### 关于 `RequireExistingTarget`（v1.5.0.0 起默认关闭）
+
+1.4.0.0 及更早版本在发布前会先 `File.Exists` 一次：目标不可见就不发布，媒体源退回 `.strm`。这在**云盘 FUSE 挂载**（CloudFS / clouddrive2 / rclone 等）上会踩坑——新入库的文件落盘后，目录项还要过几秒到几分钟才对内核可见，这期间条目会被判成「目标不存在」，UI 显示 `.strm` 路径、`Size` 是 `.strm` 文本的字节数、流信息为空，播放直接失败；等文件真正可见后，还要靠下一次 `PlaybackInfo` 触发重探测才自愈。
+
+v1.5.0.0 起默认**解析即发布**：只要路径通过安全检查就写进媒体源，存在性不再参与决策。代价很直接——如果目标**真的**缺失（路径写错、文件被删），UI 里看到的是那个真实路径而不是 `.strm`，播放时才失败，而不是提前暴露「文件不在」。需要旧行为时把 `RequireExistingTarget` 设为 `true`。
+
+`Size` 也改成尽力而为：`FileInfo.Length` 成功就填真实字节数，失败（文件还没可见、权限不足、路径是个目录）就**保持上游原值**而不是写 `0`——`0` 会被部分客户端当成空文件。这种情况下 `VerboseLogging` 的日志会显示 `(unknown bytes)`，其余字段（`Path` / `Protocol` / `Container` / `SupportsDirectStream` / `VideoType`）照常发布。
 
 ## 安全边界
 
@@ -163,6 +174,8 @@ chmod 644 /path/to/plugins/StrmLocalPathFix/*
    - 文件权限位跟着 inode 走：硬链不会让 `0600` 的文件变得可读。
 
    换句话说，能造出这种硬链的账号，本来就能直接读那个文件——**该防的是「媒体库目录不要给不可信账号写权限」**（见上文 **使用约束**），而不是指望路径策略识别硬链接。用 `AllowedPathPrefixes` 收窄范围对硬链同样无效：硬链的路径就在范围内，只是内容来自别处。
+
+8. **默认不校验目标是否存在，`Size` 是尽力而为的值。** 见上文 [`RequireExistingTarget`](#关于-requireexistingtargetv1500-起默认关闭)。目标缺失时条目仍会发布真实路径，UI 里显示的也是真实路径（不是 `.strm`），失败发生在播放而不是探测阶段；`FileInfo.Length` 拿不到时 `Size` 保持上游原值（通常是 `null`，即「未知」），不会写 `0`。要恢复「不存在就不发布」请把 `RequireExistingTarget` 设为 `true`。
 
 ## 关于 v1.2.0.0 及更早版本
 

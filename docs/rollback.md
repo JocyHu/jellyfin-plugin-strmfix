@@ -192,6 +192,8 @@ sudo mv /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml \
 sudo systemctl restart jellyfin
 ```
 
+**1.5.0.0 → 1.4.0.0 这一档特别说明。** 1.5.0.0 会往配置里写一个 `<RequireExistingTarget>` 元素，1.4.0.0 不认识它——XML 反序列化会直接忽略未知元素，**不会报错**，行为回到 1.4.0.0 的「目标不存在就不发布」。所以从 1.5 降回 1.4 不需要清理配置；反过来，从 1.4 升到 1.5 时该元素缺省即 `false`（不校验存在性），同样不需要手工补。
+
 ---
 
 ## 3. 完全卸载（清理配置）

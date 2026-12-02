@@ -110,7 +110,7 @@ StrmLocalPathFix 1.3.1.0 Active
 
 ```bash
 curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configuration" \
-  | jq '{Enabled, RepairStaleShortcutItems, VerboseLogging, AllowedPathPrefixes, ExtraAllowedExtensions, IsHealthy, HealthStatus}'
+  | jq '{Enabled, RepairStaleShortcutItems, VerboseLogging, AllowedPathPrefixes, ExtraAllowedExtensions, RequireExistingTarget, IsHealthy, HealthStatus}'
 ```
 
 健康时的期望输出：
@@ -122,6 +122,7 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
   "VerboseLogging": false,
   "AllowedPathPrefixes": [],
   "ExtraAllowedExtensions": [],
+  "RequireExistingTarget": false,
   "IsHealthy": true,
   "HealthStatus": "active: both patches installed"
 }
@@ -135,6 +136,7 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 | `HealthStatus` | `"active: both patches installed"` | 与 `STRMFIX ACTIVE:` 日志行同源（字面量刻意保留，不随补丁数变化） |
 | `Enabled` | `true` | `false` 时补丁装上但全部透传，**`IsHealthy` 依然是 `true`** |
 | `RepairStaleShortcutItems` | `true` | 关闭后不再修复陈旧 `IsShortcut=false` 的 `.strm` 行（CD2/CD3 播不了的根因），见 [troubleshooting.md §9.5](troubleshooting.md#95-additional-partscd2cd3播出来是-strm-文本) |
+| `RequireExistingTarget` | `false` | v1.5.0.0 起的默认值：**不校验目标是否存在**，解析即发布。设为 `true` 会恢复旧行为（目标不可见就不发布，条目退回 `.strm`），见 [README](../README.md#关于-requireexistingtargetv1500-起默认关闭) |
 | `AllowedPathPrefixes` | 按你的策略 | **空数组 = 允许任意本地路径**，不是"禁止"；填 `/` 表示全盘根，也是"任意"，与空数组等价 |
 
 `IsHealthy` / `HealthStatus` 是只读运行时状态（`[XmlIgnore]`），不会被写进配置文件，也不能通过 API 改。它们由服务端计算，是除日志之外**最可靠的补丁状态来源**。
@@ -195,7 +197,7 @@ curl -s -H "$AUTH" "$BASE/Items/$ITEM/PlaybackInfo" \
 | `Path` | 是**真实媒体文件**的绝对路径 | 不是 `.strm` 文件的路径 |
 | `Container` | 是真实容器（`mp4`/`mkv`/…），不是 `strm` | Postfix 按扩展名改写 |
 | `IsRemote` | `false` | 本地文件 |
-| `Size` | `== stat` 出来的真实字节数（§5.2） | 不是 `.strm` 文本的字节数 |
+| `Size` | `== stat` 出来的真实字节数（§5.2）；文件不可 stat 时可为 `null` | 不是 `.strm` 文本的字节数 |
 | `SupportsDirectStream` | `true` | Postfix 置位 |
 | `VideoType` | `"VideoFile"` | 不是 `"Placeholder"` |
 
@@ -210,6 +212,14 @@ stat -c%s "$REAL"
 ```
 
 两个数字必须相等。不相等说明 `Path` 指的文件不是你以为了的那个（常见于符号链接指向别处、或路径里有多余的转义）。注意 1.3.1.0 起本地符号链接会被解析：`Path` 报的是**解析后的真实目标**，而不是 `.strm` 里写的那个链接路径，所以拿 `.strm` 首行去 `stat` 也可能对不上——以接口返回的 `Path` 为准。
+
+**`Size` 为 `null` 是合法结果。** v1.5.0.0 起 `Size` 是尽力而为的值：`FileInfo.Length` 成功才写真实字节数，失败就**保持上游原值**（通常是 `null`，表示"未知"），不会写 `0`。所以断言要写成"要么等于 `stat -c%s`，要么是 `null`"：
+
+```bash
+[ "$SIZE" = "null" ] && echo "OK   Size = null（目标此刻不可 stat，属预期）" || [ "$SIZE" = "$(stat -c%s "$REALPATH")" ]
+```
+
+`null` 出现时先看 `RequireExistingTarget`：为 `false`（默认）说明这是设计行为（例如 FUSE 挂载还没刷新目录项，见 [troubleshooting.md §4.7](troubleshooting.md#47-新入库文件短暂不可见fuseclouddrive2-目录缓存)），重试一次通常就有值；为 `true` 则目标不存在时 Postfix 会早退，根本不会走到这里。
 
 ### 5.3 两个 API 陷阱
 
@@ -347,7 +357,7 @@ chk SupportsDirectStream "$(echo "$P" | jq -r '.MediaSources[0].SupportsDirectSt
 
 SIZE=$(echo "$P" | jq -r '.MediaSources[0].Size')
 REALPATH=$(echo "$P" | jq -r '.MediaSources[0].Path')
-chk Size "$SIZE" "$(stat -c%s "$REALPATH")"
+if [ "$SIZE" = "null" ]; then echo "OK   Size = null (target not stat-able, expected)"; else chk Size "$SIZE" "$(stat -c%s "$REALPATH")"; fi
 
 # 3) Range 206
 CODE=$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-1023' \

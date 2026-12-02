@@ -101,16 +101,82 @@ static int Run()
     Check("Protocol untouched", (int)r2.Protocol, 1);
     Check("Container untouched", r2.Container, "strm");
 
-    // ---- 4. Negative: stale path that does not exist ----
-    #pragma warning disable CS8602
+    // ---- 4. Missing local target: published by default (v1.5.0.0) ----
+    // The target does not exist yet. A FUSE cloud mount can lag minutes behind the download that
+    // wrote the .strm, so the shipped default publishes the resolved path anyway and leaves Size as
+    // upstream reported it instead of inventing 0. RequireExistingTarget=true restores the old
+    // "refuse to publish" behaviour and is covered in section 4c.
     video.Path = strm;
-    video.ShortcutPath = Path.Combine(work, "gone.mp4");
-    var msi3 = new MediaBrowser.Model.Dto.MediaSourceInfo { Path = strm, Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http, Container = "strm", SupportsDirectStream = false, VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile };
+    var missingTarget = Path.Combine(work, "gone.mp4");
+    video.ShortcutPath = missingTarget;
+    var msi3 = new MediaBrowser.Model.Dto.MediaSourceInfo { Path = strm, Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http, Container = "strm", Size = 123L, SupportsDirectStream = false, VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile };
     var args3 = new object?[] { video, msi3 };
     postfix.Invoke(null, args3);
     var r3 = (MediaBrowser.Model.Dto.MediaSourceInfo)args3[1]!;
-    Console.WriteLine("Negative (missing local target):");
-    Check("Path untouched", r3.Path, strm);
+    Console.WriteLine("Missing local target (default: publish without stat):");
+    Check("Path published", r3.Path, missingTarget);
+    Check("Protocol", (int)r3.Protocol, 0); // File
+    Check("IsRemote", r3.IsRemote, false);
+    Check("Container", r3.Container, "mp4");
+    Check("SupportsDirectStream", r3.SupportsDirectStream, true);
+    Check("Size keeps upstream value", r3.Size, 123L);
+    Check("VideoType", (int)r3.VideoType!.Value, 0);
+
+    // ---- 4b. Unstat-able target (a directory that carries a media extension) ----
+    // File.Exists is false for a directory and FileInfo.Length throws, which is the same shape as a
+    // file the FUSE layer has not made visible yet. Publishing must still happen; Size must stay as
+    // upstream reported it rather than being reset to 0.
+    var dirTarget = Path.Combine(work, "folder.mp4");
+    Directory.CreateDirectory(dirTarget);
+    video.ShortcutPath = dirTarget;
+    var msi4 = new MediaBrowser.Model.Dto.MediaSourceInfo { Path = strm, Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http, Container = "strm", Size = 456L, SupportsDirectStream = false, VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile };
+    var args4 = new object?[] { video, msi4 };
+    postfix.Invoke(null, args4);
+    var r4 = (MediaBrowser.Model.Dto.MediaSourceInfo)args4[1]!;
+    Console.WriteLine("Unstat-able local target (stat is best effort):");
+    Check("Path published", r4.Path, dirTarget);
+    Check("Container", r4.Container, "mp4");
+    Check("SupportsDirectStream", r4.SupportsDirectStream, true);
+    Check("Size keeps upstream value", r4.Size, 456L);
+
+    // ---- 4c. RequireExistingTarget=true restores the old gate ----
+    // Same input as section 4: with the switch on, a missing target must leave the stock media
+    // source untouched so Jellyfin falls back to the .strm source exactly as before v1.5.0.0.
+    var pluginType = plugin.GetType("StrmLocalPathFix.Plugin", true)!;
+    var configType = plugin.GetType("StrmLocalPathFix.PluginConfiguration", true)!;
+    var config = Activator.CreateInstance(configType)!;
+    configType.GetProperty("RequireExistingTarget", BindingFlags.Public | BindingFlags.Instance)!
+        .SetValue(config, true);
+    SeedPluginInstance(pluginType, config);
+    try
+    {
+        video.ShortcutPath = missingTarget;
+        var msi5 = new MediaBrowser.Model.Dto.MediaSourceInfo { Path = strm, Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http, Container = "strm", Size = 123L, SupportsDirectStream = false, VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile };
+        var args5 = new object?[] { video, msi5 };
+        postfix.Invoke(null, args5);
+        var r5 = (MediaBrowser.Model.Dto.MediaSourceInfo)args5[1]!;
+        Console.WriteLine("Missing local target (RequireExistingTarget=true: old behaviour):");
+        Check("Path untouched", r5.Path, strm);
+        Check("Protocol untouched", (int)r5.Protocol, 1);
+        Check("Container untouched", r5.Container, "strm");
+        Check("SupportsDirectStream untouched", r5.SupportsDirectStream, false);
+        Check("Size untouched", r5.Size, 123L);
+
+        // An existing target must still be published while the switch is on.
+        video.ShortcutPath = mp4;
+        var msi6 = new MediaBrowser.Model.Dto.MediaSourceInfo { Path = strm, Protocol = MediaBrowser.Model.MediaInfo.MediaProtocol.Http, Container = "strm", SupportsDirectStream = false, VideoType = MediaBrowser.Model.Entities.VideoType.VideoFile };
+        var args6 = new object?[] { video, msi6 };
+        postfix.Invoke(null, args6);
+        var r6 = (MediaBrowser.Model.Dto.MediaSourceInfo)args6[1]!;
+        Check("existing target still published", r6.Path, mp4);
+        Check("existing target Size", r6.Size, 4096L);
+    }
+    finally
+    {
+        // Leave the singleton unset again so the remaining sections run against shipped defaults.
+        pluginType.GetField("<Instance>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static)!
+            .SetValue(null, null);
+    }
 
     // ---- 5. .strm file must be byte-identical after everything ----
     Check(".strm unmodified", File.ReadAllText(strm).Length, ("\t " + mp4 + " \r\n# a comment\nhttp://example.com/other.mp4\n").Length);
@@ -221,6 +287,38 @@ static string RepoRoot()
     }
 
     return Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+}
+
+// Seeds Plugin.Instance with an uninitialized instance whose _configuration field points at the
+// configuration object this section drives. The real Plugin constructor needs IApplicationPaths and
+// IXmlSerializer, which are only used to locate and read the XML file; an uninitialized instance is
+// enough for Plugin.Instance.Configuration and keeps the production code path free of test hooks.
+static void SeedPluginInstance(Type pluginType, object config)
+{
+    var instance = System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(pluginType);
+
+    var configField = FindField(pluginType, "_configuration")!;
+    var syncLockField = FindField(pluginType, "_configurationSyncLock")!;
+    syncLockField.SetValue(instance, Activator.CreateInstance(syncLockField.FieldType));
+    configField.SetValue(instance, config);
+
+    pluginType.GetField("<Instance>k__BackingField", BindingFlags.NonPublic | BindingFlags.Static)!
+        .SetValue(null, instance);
+}
+
+// Walks the inheritance chain because the backing fields live on BasePlugin<T>, not on Plugin.
+static FieldInfo? FindField(Type type, string name)
+{
+    for (var current = type; current is not null; current = current.BaseType)
+    {
+        var field = current.GetField(name, BindingFlags.NonPublic | BindingFlags.Instance);
+        if (field is not null)
+        {
+            return field;
+        }
+    }
+
+    return null;
 }
 
 // Fixture root for the .strm targets.

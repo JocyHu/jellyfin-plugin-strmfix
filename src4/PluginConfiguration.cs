@@ -70,6 +70,31 @@ public sealed class PluginConfiguration : BasePluginConfiguration
     public bool RepairStaleShortcutItems { get; set; } = true;
 
     /// <summary>
+    /// Gets or sets a value indicating whether a resolved local target must already exist on disk
+    /// before the plugin publishes it as the media source. Off by default.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Off by default because the target normally lives on a network filesystem. A FUSE mount backed
+    /// by a cloud drive (CloudFS / clouddrive2 and similar) can take minutes before a freshly
+    /// downloaded file becomes visible to the kernel, and the .strm file is often written by the very
+    /// tool that is still moving the file into place. Refusing to publish the path during that window
+    /// leaves the item on the .strm text: no container, no streams, no size, so the library lists a
+    /// .strm entry and playback fails until Jellyfin re-probes the item. Publishing the path as soon
+    /// as it resolves keeps the item correct from the first scan, and playback works the moment the
+    /// file appears — no forced refresh required.
+    /// </para>
+    /// <para>
+    /// The cost of the default: when the target is genuinely missing (deleted, renamed, or a typo in
+    /// the .strm text) the item still shows the real local path and fails at playback time instead of
+    /// falling back to the .strm source. That is a display trade-off, not a security one — the path
+    /// must still pass the extension whitelist, the allowed path prefixes and the symbolic link check.
+    /// Turn this on to restore the previous behaviour and publish only targets that exist.
+    /// </para>
+    /// </remarks>
+    public bool RequireExistingTarget { get; set; }
+
+    /// <summary>
     /// Gets a value indicating whether every Harmony patch is installed and the running server
     /// version is supported. Exposed for operational checks; not persisted.
     /// </summary>

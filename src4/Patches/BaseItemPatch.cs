@@ -126,28 +126,38 @@ internal static class BaseItemPatch
                     return;
             }
 
-            if (!File.Exists(resolvedPath))
+            // Existence is a display concern, not a security one: the path already passed the
+            // extension whitelist, the allowed prefixes and the symbolic link check above. Waiting
+            // for the file to appear (a FUSE cloud mount can lag minutes behind the download) would
+            // leave the item on the .strm text with no container, no streams and no size.
+            if (Plugin.Instance?.Configuration?.RequireExistingTarget == true && !File.Exists(resolvedPath))
             {
                 return;
             }
 
             var extension = Path.GetExtension(resolvedPath);
-            long size;
+
+            // Best effort only. A target that is not stat-able right now (not yet visible, a
+            // directory, a permission problem) still gets its path published; the size is simply
+            // left as upstream reported it instead of being invented as 0.
+            long? size = null;
             try
             {
                 size = new FileInfo(resolvedPath).Length;
             }
             catch (Exception ex)
             {
-                // Unreadable file (permissions, race): leave the stock media source alone.
-                Plugin.Log.LogDebug(ex, "STRMFIX: cannot stat {Path}", resolvedPath);
-                return;
+                Plugin.Log.LogDebug(ex, "STRMFIX: stat failed, publishing path without size: {Path}", resolvedPath);
             }
 
             __result.Path = resolvedPath;
             __result.Protocol = MediaProtocol.File;
             __result.IsRemote = false;
-            __result.Size = size;
+
+            if (size.HasValue)
+            {
+                __result.Size = size.Value;
+            }
 
             // The stock code derives Container from item.Path, which for a shortcut is "strm".
             if (extension.Length > 1)
@@ -173,7 +183,7 @@ internal static class BaseItemPatch
                     "STRMFIX media source: {File} -> {Path} ({Size} bytes)",
                     item.Path,
                     resolvedPath,
-                    size);
+                    size?.ToString() ?? "unknown");
             }
         }
         catch (Exception ex)

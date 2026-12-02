@@ -60,6 +60,7 @@ grep -cF 'STRMFIX DEGRADED' "$LOG"    # 本次部署后新增的才要处理
 | 面板版本号比实际装的新版本旧 | 旧目录 / 旧 DLL 没清干净 | [§7](#7-插件显示旧版本号) |
 | 改了前缀或扩展名，行为没变 | 配置需要**重启**才重载；或旧 `<AllowedPathPrefixes>` 还在 XML 里 | [§8](#8-配置不生效) |
 | `PlaybackInfo` 返回 `Protocol=strm` / `Container=strm` | 该条目没被补丁覆盖（区分本地/远程） | [§9](#9-playbackinfo-返回-containerstrm) |
+| 新入库文件显示 `.strm`、`Size` 68、0 条流，几分钟后自己好了 | 云盘 FUSE 挂载的目录缓存延迟（1.5.0.0 起不再触发） | [§4.7](#47-新入库文件短暂不可见fuseclouddrive2-目录缓存) |
 | `curl` 一律 **401** | 用了 `X-Emby-Token` 头 | [§10](#10-其它常见现象) |
 | `curl` **400** | 短 id / 非法 `UserId` 参数 | [§10](#10-其它常见现象) |
 | 站点列表一片 `strm`，但单条 `PlaybackInfo` 正常 | 列表走 DB 缓存 | [§10](#10-其它常见现象) |
@@ -191,12 +192,9 @@ Prefix 在拒绝时会打自己的 Warning，就在上游那行之前/附近：
 
 ### 4.4 `.strm` 文件不存在 / 只有注释
 
-Prefix 有两个**故意透传**的早退分支：
+**`.strm` 文件本身**不存在、或一行有效内容都没有（空文件、全是 `#` 注释）时，Prefix 会**故意透传**，交回上游按原样记录"文件缺失"。这类上游警告是**设计如此**，不是故障。检查：`ls -l <那个 .strm 文件>`、`cat -A <那个 .strm 文件> | head`。
 
-- `File.Exists(path)` 为 false → 交回上游，让上游按原样记录"文件缺失"。
-- 一行有效内容都没有（空文件、全是 `#` 注释）→ 交回上游。
-
-这两种情况出现上游警告是**设计如此**，不是故障。检查：`ls -l <那个 .strm 文件>`、`cat -A <那个 .strm 文件> | head`。
+注意这里说的是 `.strm` 文件，**不是它指向的目标**。目标文件在不在**默认不再参与决策**（v1.5.0.0 起 `RequireExistingTarget` 默认 `false`）：只要路径通过安全检查就发布，目标暂时不可见也能正常播放。若你把 `RequireExistingTarget` 设成了 `true`，才会恢复「目标不存在就不发布、条目退回 `.strm`」的旧行为——此时看到的 `.strm` 路径属于配置的预期结果，而不是故障。目标缺失时的现象与处置见 [4.7](#47-新入库文件短暂不可见fuseclouddrive2-目录缓存)。
 
 ### 4.5 配置里关了补丁
 
@@ -216,6 +214,14 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 [INF] STRMFIX media source: <strm 文件> -> <本地绝对路径> (<字节数> bytes)
 ```
 
+目标文件此刻不可见（`FileInfo.Length` 拿不到，典型是 FUSE 挂载还没刷新目录项）时，括号里会是 `unknown` 而不是字节数，**其余字段照常发布**：
+
+```
+[INF] STRMFIX media source: <strm 文件> -> <本地绝对路径> (unknown bytes)
+```
+
+这行是 `Debug` 级别的诊断（`VerboseLogging` 下才可见），说明路径已发布、`Size` 保持上游原值。若你想让它变成硬错误，把 `RequireExistingTarget` 设成 `true`。
+
 远程条目会打：
 
 ```
@@ -223,6 +229,24 @@ curl -s -H "$AUTH" "$BASE/Plugins/9b0f4a52-1c6d-4f7e-9a3b-2d8c5e71b4a6/Configura
 ```
 
 有 `shortcut:` 但没有 `media source:`，说明 Postfix 那一侧没走到（见 [§9](#9-playbackinfo-返回-containerstrm)）。两条都没有，说明 Prefix 根本没被调用（回到 4.1 / 4.2）。
+
+### 4.7 新入库文件短暂不可见（FUSE/clouddrive2 目录缓存）
+
+**现象。** 云盘挂载（CloudFS、clouddrive2、rclone mount 等）上刚入库的文件，宿主机上 `ls` 已经能看到，Jellyfin 侧却表现成「目标不存在」：条目在详情页显示 `.strm` 路径、`Size` 是 `.strm` 文本的字节数（常见 **68**）、`MediaStreams` 为空（**0 条流**），点播放直接失败。几分钟后（典型 3–5 分钟）自己又好了。
+
+**根因。** 文件先落在云盘侧，挂载点上的目录项要对内核可见还得等一次缓存刷新。这期间 `File.Exists` / `FileInfo.Length` 都是「不存在」，但文件**确实在**，只是还没出现。
+
+**结论：v1.5.0.0 起不用再等。** `RequireExistingTarget` 默认 `false`，插件**解析即发布**：路径通过安全检查就写进媒体源，文件出现之前 `Size` 只是「未知」（保持上游原值，不写 `0`），`Path` / `Protocol` / `Container` / `SupportsDirectStream` / `VideoType` 全部照常发布。文件一旦对内核可见，播放立刻就能走 DirectPlay，**不再依赖**「下次 `PlaybackInfo` 触发 FullRefresh 重探测」这个自愈路径。
+
+**升级前留下的旧条目怎么办。** 1.4.0.0 及更早版本会把这类条目缓存成「目标不存在、退回 `.strm`」，升级后不会自动重算。触发一次即可刷新：
+
+```bash
+curl -s -H "$AUTH" "$BASE/Items/<itemId>/PlaybackInfo?StartTimeTicks=0" > /dev/null
+```
+
+或者对整库触发一次「刷新元数据 → 替换所有元数据」（较慢，但一次性）。确认生效：`MediaSources[0].Path` 变成真实路径、`Protocol` 为 `File`。
+
+**要保留旧行为时**（例如你的存储是普通本地盘、就是希望缺失目标别发布），把 `RequireExistingTarget` 设成 `true`：目标不可见时条目会继续退回 `.strm`，等文件可见后靠下一次 `PlaybackInfo` 重探测自愈——也就是 1.4.0.0 的行为。
 
 ---
 
@@ -517,13 +541,13 @@ cat /var/lib/jellyfin/plugins/configurations/StrmLocalPathFix.xml
 | 3 | `Enabled` | 接口 `"Enabled": false` | 改回 `true` + 重启 |
 | 4 | 条目是不是 shortcut | `Data.IsShortcut=false` 且 `RepairStaleShortcutItems=false`；或 `Path` 不以 `.strm` 结尾；或是"游离行"（`ParentId`/`TopParentId` 为 `NULL`） | 见 [§4.2](#42-这条条目不是-shortcut最常见)；CD2/CD3 这类 additional parts 见 [§9.5](#95-additional-partscd2cd3播出来是-strm-文本) |
 | 5 | 首行是否被拒 | 日志 `STRMFIX: rejected ...` | 按原因改，见 [§4.3](#43-首行被路径策略拒绝了) |
-| 6 | 目标文件在不在 | `ls -l <真实路径>` | 悬空 `.strm`：补文件，或修 `.strm`。若日志是 `symbolic link: unresolvable symbolic link`，说明 `.strm` 指向的链接本身悬空——修链接目标，补文件没用 |
+| 6 | 目标文件在不在 | `ls -l <真实路径>` | **v1.5.0.0 起目标不存在不会导致这条退回 `strm`**（见 [§4.7](#47-新入库文件短暂不可见fuseclouddrive2-目录缓存)），所以这里只用来解释"为什么播放失败"或"为什么 `Size` 是 unknown"，不再是 `Protocol=strm` 的原因。仅当 `RequireExistingTarget=true` 时，目标缺失才会让 Postfix 早退、条目回到 `strm`——那是配置的预期结果，改回 `false` 即可。悬空 `.strm`：补文件，或修 `.strm`。若日志是 `symbolic link: unresolvable symbolic link`，说明 `.strm` 指向的链接本身悬空——修链接目标，补文件没用 |
 | 7 | 目标文件权限 | `sudo -u jellyfin stat -c%s <真实路径>` | 给 jellyfin 读权限（目录 `x`、文件 `r`） |
 | 8 | 扩展名 | 见 [§8.2 ④](#82-四个必查点) | 加 `ExtraAllowedExtensions` |
 
 两点容易忽略的行为：
 
-- **Postfix 在目标文件不存在时直接返回，不改写媒体源**（它和 Prefix 一样有"宁可交回上游"的早退）。文件被删/改名后 `PlaybackInfo` 会回到 `strm`，属预期。
+- **Postfix 默认不看目标文件在不在**（v1.5.0.0 起）。只要路径通过安全检查就改写媒体源；目标暂时不可见时 `Size` 保持上游原值（日志里显示 `(unknown bytes)`），其余字段照常发布。文件被删/改名后条目仍然发布真实路径，**失败发生在播放阶段**——这是有意的取舍，见 [§4.7](#47-新入库文件短暂不可见fuseclouddrive2-目录缓存)。把 `RequireExistingTarget` 设为 `true` 才会回到"目标不存在就不改写"的旧行为。
 - **`Protocol=File` 但 `Container` 还是 `strm`**：只可能出现在目标路径没有扩展名（或扩展名为空）的情况下——Postfix 只有在 `extension.Length > 1` 时才改写 `Container`。给文件加正常扩展名即可。
 
 ### 9.3 `POST /Items/{id}/Refresh` 不是修复手段

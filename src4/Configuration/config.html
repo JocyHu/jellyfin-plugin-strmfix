@@ -78,6 +78,22 @@
 
                         <div class="checkboxContainer checkboxContainer-withDescription">
                             <label class="emby-checkbox-label">
+                                <input is="emby-checkbox" type="checkbox" id="requireExistingTarget" />
+                                <span>要求目标文件已存在</span>
+                            </label>
+                            <div class="fieldDescription">
+                                默认关闭。关闭时只要 .strm 里的本地路径通过安全检查就直接发布，
+                                不等目标文件出现；FUSE 云挂载（CloudFS / clouddrive2）新入库的文件
+                                往往要过几分钟才对内核可见，关闭此项时条目一扫描就是正确的容器与流，
+                                文件一落地即可播放，不必等 Jellyfin 重新探测。
+                                代价：目标真的缺失（被删、改名或写错）时，界面仍显示真实本地路径，
+                                播放时才失败，而不是退回 .strm。开启则恢复旧行为：只有目标已存在才发布。
+                                这项不影响安全检查（扩展名白名单、允许前缀、符号链接解析照旧）。
+                            </div>
+                        </div>
+
+                        <div class="checkboxContainer checkboxContainer-withDescription">
+                            <label class="emby-checkbox-label">
                                 <input is="emby-checkbox" type="checkbox" id="verboseLogging" />
                                 <span>详细日志</span>
                             </label>
@@ -384,6 +400,7 @@
                     var enabled = document.querySelector('#enabled');
                     var verbose = document.querySelector('#verboseLogging');
                     var repair = document.querySelector('#repairStaleShortcutItems');
+                    var requireExisting = document.querySelector('#requireExistingTarget');
                     var prefixes = document.querySelector('#allowedPathPrefixes');
                     var extensions = document.querySelector('#extraAllowedExtensions');
 
@@ -397,6 +414,10 @@
 
                     if (repair) {
                         repair.checked = config.RepairStaleShortcutItems !== false;
+                    }
+
+                    if (requireExisting) {
+                        requireExisting.checked = config.RequireExistingTarget === true;
                     }
 
                     if (prefixes) {
@@ -450,12 +471,14 @@
                         var enabled = document.querySelector('#enabled');
                         var verbose = document.querySelector('#verboseLogging');
                         var repair = document.querySelector('#repairStaleShortcutItems');
+                        var requireExisting = document.querySelector('#requireExistingTarget');
                         var prefixes = document.querySelector('#allowedPathPrefixes');
                         var extensions = document.querySelector('#extraAllowedExtensions');
 
                         config.Enabled = enabled ? enabled.checked : true;
                         config.VerboseLogging = verbose ? verbose.checked : false;
                         config.RepairStaleShortcutItems = repair ? repair.checked : true;
+                        config.RequireExistingTarget = requireExisting ? requireExisting.checked : false;
                         config.AllowedPathPrefixes = prefixes ? textToArray(prefixes.value) : [];
                         config.ExtraAllowedExtensions = extensions ? textToArray(extensions.value) : [];
 
