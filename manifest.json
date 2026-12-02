@@ -10,7 +10,10 @@
       {
         "version": "1.4.0.0",
         "changelog": "Fixes additional parts (CD2/CD3...) that could not be played after a library migration. FFProbeVideoInfo.GetMediaInfo only reads a .strm file when item.IsShortcut is already true, and that flag is assigned only while an item is first resolved; additional-part rows are persisted as Video entities that Jellyfin only ever refreshes in place, so they kept IsShortcut=false, ShortcutPath empty and were handed to the client as the .strm text itself, with no media streams, run time or size. A new prefix on FFProbeVideoInfo.GetMediaInfo repairs such a row before the flag is inspected, so the stock shortcut path then probes the real target and the item gains genuine MediaStreams, RunTimeTicks and Size. The repair only applies when the .strm line passes the existing path policy, it is persisted by the metadata refresh that follows (IsShortcut and ShortcutPath are serialized properties of the item being saved), and it can be turned off with the new RepairStaleShortcutItems switch. BaseItem.GetVersionInfo gained a matching fallback so a .strm item can never be published as a media source even if the first patch did not run. Generic targeting is per closed instantiation (Video, Movie, Episode, Trailer, MusicVideo) because Harmony cannot patch an open generic definition. The three patches still install atomically and roll back together.",
-        "targetAbi": "13.0.0"
+        "targetAbi": "13.0.0",
+        "sourceUrl": "https://github.com/JocyHu/jellyfin-plugin-strmfix/releases/download/v1.4.0.0/StrmLocalPathFix_1.4.0.0.zip",
+        "checksum": "C7C5AA3DA6F2A10EDD1A7C052BB2E16E",
+        "timestamp": "2026-12-02T08:02:33Z"
       },
       {
         "version": "1.3.1.0",
